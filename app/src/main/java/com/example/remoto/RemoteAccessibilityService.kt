@@ -12,7 +12,6 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.Point
 import android.graphics.Rect
-import android.graphics.RectF
 import android.graphics.PixelFormat
 import android.graphics.drawable.ColorDrawable
 import android.hardware.display.DisplayManager
@@ -101,13 +100,6 @@ class RemoteAccessibilityService : AccessibilityService() {
     private var cy = 0f
     private var cursorActive = false
     private var lastPointerMove = 0L
-    private var ring: RingView? = null
-    private var ringLp: WindowManager.LayoutParams? = null
-    private var ringWm: WindowManager? = null
-    private var ringPresentation: Presentation? = null
-    private var ringDisplayId: Int = Display.DEFAULT_DISPLAY
-    private var ringBounds: Rect? = null
-    private val hideRing = Runnable { ring?.visibility = View.GONE }
     private class Cand(val node: AccessibilityNodeInfo, val rect: Rect)
     private val hideCursor = Runnable {
         cursor?.visibility = View.GONE
@@ -170,7 +162,6 @@ class RemoteAccessibilityService : AccessibilityService() {
         main.removeCallbacksAndMessages(verifyOverlayToken)
         main.post {
             removeCursor()
-            removeRing()
         }
     }
 
@@ -185,9 +176,6 @@ class RemoteAccessibilityService : AccessibilityService() {
             override fun onDisplayRemoved(displayId: Int) {
                 failedOverlayMethods.remove(displayId)
                 shizukuOverlayBlockedUntil.remove(displayId)
-                if (ringDisplayId == displayId) {
-                    removeRing()
-                }
                 if (activeDisplayId == displayId) {
                     activeDisplayId = Display.DEFAULT_DISPLAY
                     manualDisplaySelected = false
@@ -369,8 +357,7 @@ class RemoteAccessibilityService : AccessibilityService() {
             "BRIGHT_UP" -> brightness(1)
             "BRIGHT_DOWN" -> brightness(-1)
             "OK" -> {
-                if (ring?.visibility == View.VISIBLE && ringDisplayId == activeDisplayId) okPress()
-                else if (!sendPcKey(KeyEvent.KEYCODE_DPAD_CENTER) { dpad(4) }) dpad(4)
+                if (!sendPcKey(KeyEvent.KEYCODE_DPAD_CENTER) { dpad(4) }) dpad(4)
             }
             "UP" -> arrow(0, KeyEvent.KEYCODE_DPAD_UP)
             "DOWN" -> arrow(1, KeyEvent.KEYCODE_DPAD_DOWN)
@@ -426,14 +413,6 @@ class RemoteAccessibilityService : AccessibilityService() {
     private fun arrow(dir: Int, keyCode: Int) {
         hideCursorNow()
         main.removeCallbacksAndMessages(focusRecoverToken)
-        if (ring?.visibility == View.VISIBLE) {
-            if (ringDisplayId == activeDisplayId) {
-                moveVirtual(dir, true)
-                return
-            } else {
-                removeRing()
-            }
-        }
         val targetId = activeDisplayId
         val beforeNode = activeDisplayRoot()?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
         val beforeRect = beforeNode?.let { Rect().apply { it.getBoundsInScreen(this) } }
@@ -486,7 +465,6 @@ class RemoteAccessibilityService : AccessibilityService() {
         // El evento de teclado no movió el foco desde afterNode: intentamos moverlo al elemento vecino en dir
         val next = afterNode.focusSearch(direction)
         if (next != null && next != afterNode && next.performAction(AccessibilityNodeInfo.ACTION_FOCUS)) {
-            removeRing()
             return
         }
 
@@ -497,17 +475,7 @@ class RemoteAccessibilityService : AccessibilityService() {
         val small = all.filter { it.rect.width().toFloat() * it.rect.height() < screenArea * 0.7f }
         val focusables = small.filter { it.node.isFocusable && it.node.isVisibleToUser }
         val geom = nearestInDirection(focusables, afterRect, dir)
-        if (geom != null && geom.node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)) {
-            removeRing()
-            return
-        }
-
-        // Si el vecino en dir solo es clicable (no focusable), permitimos seleccionarlo con el recuadro
-        val clickables = small.filter { it.node.isClickable && it.node.isVisibleToUser }
-        val clickableNeighbor = nearestInDirection(clickables, afterRect, dir)
-        if (clickableNeighbor != null) {
-            showRing(clickableNeighbor.rect)
-        }
+        geom?.node?.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
     }
 
     private fun nearestInDirection(list: List<Cand>, from: Rect, dir: Int): Cand? {
@@ -540,12 +508,10 @@ class RemoteAccessibilityService : AccessibilityService() {
         if (canUseIme && RemoteKeyboardService.isSelected(this)) {
             val ime = RemoteKeyboardService.instance
             if (ime != null && ime.sendPcKey(keyCode)) {
-                removeRing()
                 return true
             }
         }
         if (ShizukuBridge.sendKey(keyCode, targetId, onFailed)) {
-            removeRing()
             return true
         }
         return false
@@ -726,7 +692,6 @@ class RemoteAccessibilityService : AccessibilityService() {
         }
         val next = current.focusSearch(direction)
         if (next != null && next.performAction(AccessibilityNodeInfo.ACTION_FOCUS)) {
-            removeRing()
             return true
         }
         // Borde de la lista: se desplaza como lo haría la app
@@ -741,62 +706,34 @@ class RemoteAccessibilityService : AccessibilityService() {
         collect(root, all, 0)
         val sz = activeDisplaySize()
         val screenArea = sz.x.toFloat() * sz.y
-        var list: List<Cand> = all.filter { it.rect.width().toFloat() * it.rect.height() < screenArea * 0.7f }
-        val focusables = list.filter { it.node.isFocusable }
-        val ringOnNonFocusable = ringBounds != null && list.any { it.rect == ringBounds } && focusables.none { it.rect == ringBounds }
-        if (focusables.size >= 2 && !ringOnNonFocusable) list = focusables
-        if (list.isEmpty()) return
-
-        var cur: Rect? = ringBounds?.let { r -> list.firstOrNull { it.rect == r }?.rect }
-        if (cur == null) {
-            val f = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-            if (f != null) {
-                val fr = Rect()
-                f.getBoundsInScreen(fr)
-                if (list.any { it.rect == fr }) cur = fr
-            }
+        val focusables = all.filter {
+            it.node.isFocusable && it.rect.width().toFloat() * it.rect.height() < screenArea * 0.7f
         }
-        if (cur == null) {
-            // Primera pulsación: se marca el elemento más arriba y a la izquierda
-            val first = list.minWithOrNull(compareBy<Cand>({ it.rect.top / 40 }, { it.rect.left }))
-            if (first != null) showRing(first.rect)
+        if (focusables.isEmpty()) {
+            if (retry) {
+                val center = Rect(sz.x / 2 - 1, sz.y / 2 - 1, sz.x / 2 + 1, sz.y / 2 + 1)
+                scrollForDirection(root, center, dir)
+            }
             return
         }
 
-        val cx = cur.exactCenterX()
-        val cy = cur.exactCenterY()
-        var best: Cand? = null
-        var bestScore = Float.MAX_VALUE
-        for (c in list) {
-            if (c.rect == cur) continue
-            val dx = c.rect.exactCenterX() - cx
-            val dy = c.rect.exactCenterY() - cy
-            val primary = when (dir) {
-                0 -> -dy
-                1 -> dy
-                2 -> -dx
-                else -> dx
-            }
-            if (primary <= 4f) continue
-            val perp = if (dir < 2) abs(dx) else abs(dy)
-            val score = primary + 2f * perp
-            if (score < bestScore) {
-                bestScore = score
-                best = c
-            }
+        val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        val cur: Rect? = if (focused != null) {
+            Rect().apply { focused.getBoundsInScreen(this) }.takeIf { fr -> focusables.any { it.rect == fr } }
+        } else {
+            focusables.firstOrNull { it.node.isSelected }?.rect
         }
-        val target = best
+        if (cur == null) {
+            val first = focusables.minWithOrNull(compareBy<Cand>({ it.rect.top / 40 }, { it.rect.left }))
+            first?.node?.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+            return
+        }
+
+        val target = nearestInDirection(focusables, cur, dir)
         if (target != null) {
-            if (RemoteKeyboardService.isSelected(this) && target.node.isFocusable &&
-                target.node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
-            ) {
-                removeRing()
-                return
-            }
-            showRing(target.rect)
+            target.node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
             return
         }
-        // No hay más elementos en esa dirección: se desplaza la lista y se vuelve a intentar una vez
         if (retry && scrollForDirection(root, cur, dir)) {
             main.postDelayed({ moveVirtual(dir, false) }, 450)
         }
@@ -830,27 +767,8 @@ class RemoteAccessibilityService : AccessibilityService() {
         return best?.performAction(action) ?: false
     }
 
-    /** OK: pulsa el elemento marcado; si no se puede, toca en su centro. */
+    /** OK: pulsa el elemento con foco; si no, hace clic donde está el puntero si sigue activo. */
     private fun okPress() {
-        val r = ringBounds
-        if (r != null && ring?.visibility == View.VISIBLE && ringDisplayId == activeDisplayId) {
-            val root = activeDisplayRoot()
-            if (root != null) {
-                val all = ArrayList<Cand>()
-                collect(root, all, 0)
-                val match = all.firstOrNull { it.rect == r }
-                var n: AccessibilityNodeInfo? = match?.node
-                while (n != null) {
-                    if (n.isClickable && n.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return
-                    n = n.parent
-                }
-            }
-            val path = Path()
-            path.moveTo(r.exactCenterX(), r.exactCenterY())
-            gesture(path, 60)
-            return
-        }
-        // Sin recuadro: se usa el elemento con foco
         val root = activeDisplayRoot()
         val focused = root?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
             ?: root?.findFocus(AccessibilityNodeInfo.FOCUS_ACCESSIBILITY)
@@ -876,163 +794,6 @@ class RemoteAccessibilityService : AccessibilityService() {
         }
         // Sin foco: solo si el puntero sigue activo se hace clic donde está
         if (cursorActive && System.currentTimeMillis() - lastPointerMove < 60000L) clickAtCursor(false)
-    }
-
-    private fun showRing(r: Rect) {
-        val targetDisplay = activeDisplay()
-        val targetId = targetDisplay?.displayId ?: Display.DEFAULT_DISPLAY
-        if (targetId != ringDisplayId) {
-            removeRing()
-        }
-        ringBounds = r
-        val existing = ring
-        val lp = ringLp
-        if (existing == null || lp == null) {
-            if (targetId == Display.DEFAULT_DISPLAY || targetDisplay == null) {
-                val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
-                val view = RingView(this)
-                val params = WindowManager.LayoutParams(
-                    r.width(), r.height(),
-                    WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                        WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                        WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
-                    PixelFormat.TRANSLUCENT
-                ).apply {
-                    gravity = Gravity.TOP or Gravity.START
-                    x = r.left
-                    y = r.top
-                }
-                try {
-                    wm.addView(view, params)
-                    ring = view
-                    ringLp = params
-                    ringWm = wm
-                    ringPresentation = null
-                    ringDisplayId = targetId
-                } catch (e: Exception) {
-                    return
-                }
-            } else {
-                var added = false
-                for ((wm, ctx, type, _) in buildOverlayCandidates(targetDisplay)) {
-                    val view = RingView(ctx)
-                    val params = WindowManager.LayoutParams(
-                        r.width(), r.height(),
-                        type,
-                        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                            WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                            WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
-                        PixelFormat.TRANSLUCENT
-                    ).apply {
-                        gravity = Gravity.TOP or Gravity.START
-                        x = r.left
-                        y = r.top
-                    }
-                    try {
-                        wm.addView(view, params)
-                        ring = view
-                        ringLp = params
-                        ringWm = wm
-                        ringPresentation = null
-                        ringDisplayId = targetId
-                        added = true
-                        break
-                    } catch (_: Exception) {
-                    }
-                }
-                if (!added) {
-                    val presTypes = listOf(
-                        WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-                        WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-                        null
-                    )
-                    for (pType in presTypes) {
-                        try {
-                            val base = if (pType == WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY) this else (applicationContext ?: this)
-                            val pres = object : Presentation(base, targetDisplay, android.R.style.Theme_Translucent_NoTitleBar_Fullscreen) {}
-                            val view = RingView(pres.context)
-                            val win = pres.window
-                            if (win != null) {
-                                if (pType != null) win.setType(pType)
-                                win.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
-                                win.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
-                                win.addFlags(
-                                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                                        WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                                        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                                        WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
-                                )
-                                win.setGravity(Gravity.TOP or Gravity.START)
-                            }
-                            pres.setContentView(view)
-                            pres.show()
-                            if (win != null) {
-                                win.setLayout(r.width(), r.height())
-                                win.attributes = win.attributes.apply {
-                                    x = r.left
-                                    y = r.top
-                                }
-                            }
-                            ring = view
-                            ringLp = win?.attributes
-                            ringWm = null
-                            ringPresentation = pres
-                            ringDisplayId = targetId
-                            added = true
-                            break
-                        } catch (_: Exception) {
-                        }
-                    }
-                }
-                if (!added) return
-            }
-        } else {
-            lp.width = r.width()
-            lp.height = r.height()
-            lp.x = r.left
-            lp.y = r.top
-            try {
-                val pres = ringPresentation
-                if (pres != null) {
-                    pres.window?.setLayout(r.width(), r.height())
-                    pres.window?.attributes = lp
-                } else {
-                    (ringWm ?: (getSystemService(Context.WINDOW_SERVICE) as WindowManager)).updateViewLayout(existing, lp)
-                }
-            } catch (e: Exception) {
-            }
-        }
-        ring?.visibility = View.VISIBLE
-        ringPresentation?.window?.decorView?.visibility = View.VISIBLE
-        ring?.invalidate()
-        main.removeCallbacks(hideRing)
-        main.postDelayed(hideRing, 10000)
-    }
-
-    private fun removeRing() {
-        val pres = ringPresentation
-        ringPresentation = null
-        val view = ring
-        ring = null
-        ringLp = null
-        val wm = ringWm ?: (getSystemService(Context.WINDOW_SERVICE) as WindowManager)
-        ringWm = null
-        ringDisplayId = Display.DEFAULT_DISPLAY
-        ringBounds = null
-        if (pres != null) {
-            try {
-                pres.dismiss()
-            } catch (_: Exception) {
-            }
-        } else if (view != null) {
-            try {
-                wm.removeView(view)
-            } catch (_: Exception) {
-            }
-        }
     }
 
     // ---------- Encender / apagar ----------
@@ -1251,7 +1012,6 @@ class RemoteAccessibilityService : AccessibilityService() {
         manualDisplaySelected = true
         failedOverlayMethods.remove(target.displayId)
         shizukuOverlayBlockedUntil.remove(target.displayId)
-        if (ringDisplayId != target.displayId) removeRing()
         switchActiveDisplay(target, recenter = target.displayId != activeDisplayId)
         lastPointerMove = System.currentTimeMillis()
         if (!revealCursor) {
@@ -1901,30 +1661,5 @@ class CursorView(context: Context, displaySize: Point? = null) : View(context) {
         canvas.restore()
         canvas.drawPath(p, fill)
         canvas.drawPath(p, edge)
-    }
-}
-
-/** Recuadro que marca el elemento seleccionado con la cruceta. */
-class RingView(context: Context) : View(context) {
-    private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0x22FFFFFF
-        style = Paint.Style.FILL
-    }
-    private val outline = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xFF1E88E5.toInt()
-        style = Paint.Style.STROKE
-        strokeWidth = 12f
-    }
-    private val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xFFFFFFFF.toInt()
-        style = Paint.Style.STROKE
-        strokeWidth = 6f
-    }
-
-    override fun onDraw(canvas: Canvas) {
-        val rect = RectF(6f, 6f, width - 6f, height - 6f)
-        canvas.drawRoundRect(rect, 16f, 16f, fill)
-        canvas.drawRoundRect(rect, 16f, 16f, outline)
-        canvas.drawRoundRect(rect, 16f, 16f, stroke)
     }
 }
