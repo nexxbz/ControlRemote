@@ -556,7 +556,17 @@ class ShizukuInputService : IShizukuInput.Stub() {
         }
     }
 
-    override fun sendKey(keyCode: Int): Boolean {
+    private val setDisplayIdMethod: Method? by lazy {
+        try {
+            InputEvent::class.java.getMethod("setDisplayId", Int::class.javaPrimitiveType)
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    override fun sendKey(keyCode: Int): Boolean = sendKeyOnDisplay(keyCode, Display.DEFAULT_DISPLAY)
+
+    override fun sendKeyOnDisplay(keyCode: Int, displayId: Int): Boolean {
         val now = SystemClock.uptimeMillis()
         val down = KeyEvent(
             now, now, KeyEvent.ACTION_DOWN, keyCode, 0, 0,
@@ -566,6 +576,13 @@ class ShizukuInputService : IShizukuInput.Stub() {
             now, now + 20, KeyEvent.ACTION_UP, keyCode, 0, 0,
             KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD
         )
+        if (displayId != Display.DEFAULT_DISPLAY && displayId >= 0) {
+            try {
+                setDisplayIdMethod?.invoke(down, displayId)
+                setDisplayIdMethod?.invoke(up, displayId)
+            } catch (_: Throwable) {
+            }
+        }
         val ok1 = injectEvent(down)
         val ok2 = injectEvent(up)
         return ok1 && ok2

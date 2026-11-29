@@ -211,7 +211,7 @@ class WifiController : RemoteController {
         }
     }
 
-    fun selectDisplay(index: Int) = sendLine("DISP:$index")
+    fun selectDisplay(index: Int, showCursor: Boolean = true) = sendLine("DISP:$index:${if (showCursor) 1 else 0}")
     fun hideMouse() = sendLine("M_HIDE:")
 
     override fun send(key: Key) = sendLine("K:${key.name}")

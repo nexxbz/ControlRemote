@@ -2,6 +2,7 @@ package com.example.remoto
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.app.ActivityOptions
 import android.app.Presentation
 import android.content.Context
 import android.content.Intent
@@ -35,6 +36,7 @@ import android.view.View
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.io.OutputStream
@@ -101,6 +103,9 @@ class RemoteAccessibilityService : AccessibilityService() {
     private var lastPointerMove = 0L
     private var ring: RingView? = null
     private var ringLp: WindowManager.LayoutParams? = null
+    private var ringWm: WindowManager? = null
+    private var ringPresentation: Presentation? = null
+    private var ringDisplayId: Int = Display.DEFAULT_DISPLAY
     private var ringBounds: Rect? = null
     private val hideRing = Runnable { ring?.visibility = View.GONE }
     private class Cand(val node: AccessibilityNodeInfo, val rect: Rect)
@@ -180,6 +185,9 @@ class RemoteAccessibilityService : AccessibilityService() {
             override fun onDisplayRemoved(displayId: Int) {
                 failedOverlayMethods.remove(displayId)
                 shizukuOverlayBlockedUntil.remove(displayId)
+                if (ringDisplayId == displayId) {
+                    removeRing()
+                }
                 if (activeDisplayId == displayId) {
                     activeDisplayId = Display.DEFAULT_DISPLAY
                     manualDisplaySelected = false
@@ -338,16 +346,16 @@ class RemoteAccessibilityService : AccessibilityService() {
             "C" -> clickAtCursor(arg == "R")
             "S" -> scrollAtCursor(arg.toIntOrNull() ?: 0)
             "D" -> if (arg == "1") dragStart() else dragEnd()
-            "DISP" -> selectDisplayByIndex(arg.toIntOrNull() ?: 0)
+            "DISP" -> selectDisplayByIndex(arg)
             "M_HIDE" -> hideCursorNow()
         }
     }
 
     private fun key(name: String) {
         when (name) {
-            "HOME" -> performGlobalAction(GLOBAL_ACTION_HOME)
-            "BACK" -> performGlobalAction(GLOBAL_ACTION_BACK)
-            "MENU" -> if (!sendPcKey(KeyEvent.KEYCODE_MENU)) performGlobalAction(GLOBAL_ACTION_RECENTS)
+            "HOME" -> goHome()
+            "BACK" -> goBack()
+            "MENU" -> if (!sendPcKey(KeyEvent.KEYCODE_MENU) { performGlobalAction(GLOBAL_ACTION_RECENTS) }) performGlobalAction(GLOBAL_ACTION_RECENTS)
             "SETTINGS" -> performGlobalAction(GLOBAL_ACTION_NOTIFICATIONS)
             "POWER" -> power()
             "VOL_UP" -> volume(AudioManager.ADJUST_RAISE)
@@ -361,8 +369,8 @@ class RemoteAccessibilityService : AccessibilityService() {
             "BRIGHT_UP" -> brightness(1)
             "BRIGHT_DOWN" -> brightness(-1)
             "OK" -> {
-                if (ring?.visibility == View.VISIBLE) okPress()
-                else if (!sendPcKey(KeyEvent.KEYCODE_DPAD_CENTER)) dpad(4)
+                if (ring?.visibility == View.VISIBLE && ringDisplayId == activeDisplayId) okPress()
+                else if (!sendPcKey(KeyEvent.KEYCODE_DPAD_CENTER) { dpad(4) }) dpad(4)
             }
             "UP" -> arrow(0, KeyEvent.KEYCODE_DPAD_UP)
             "DOWN" -> arrow(1, KeyEvent.KEYCODE_DPAD_DOWN)
@@ -374,8 +382,42 @@ class RemoteAccessibilityService : AccessibilityService() {
             "SCREENSHOT" -> performGlobalAction(GLOBAL_ACTION_TAKE_SCREENSHOT)
             "SPACE" -> typeText(" ")
             "BACKSPACE" -> backspace()
-            "ENTER" -> if (!sendPcKey(KeyEvent.KEYCODE_ENTER)) enter()
+            "ENTER" -> if (!sendPcKey(KeyEvent.KEYCODE_ENTER) { enter() }) enter()
             else -> if (name.length == 2 && name[0] == 'N' && name[1].isDigit()) typeText(name.substring(1))
+        }
+    }
+
+    private fun goBack() {
+        val targetId = activeDisplayId
+        if (targetId == Display.DEFAULT_DISPLAY) {
+            performGlobalAction(GLOBAL_ACTION_BACK)
+            return
+        }
+        if (!sendPcKey(KeyEvent.KEYCODE_BACK) { performGlobalAction(GLOBAL_ACTION_BACK) }) {
+            performGlobalAction(GLOBAL_ACTION_BACK)
+        }
+    }
+
+    private fun goHome() {
+        val targetId = activeDisplayId
+        if (targetId == Display.DEFAULT_DISPLAY) {
+            performGlobalAction(GLOBAL_ACTION_HOME)
+            return
+        }
+        if (!sendPcKey(KeyEvent.KEYCODE_HOME) { launchHomeOnDisplay(targetId) }) {
+            launchHomeOnDisplay(targetId)
+        }
+    }
+
+    private fun launchHomeOnDisplay(displayId: Int) {
+        try {
+            val opts = ActivityOptions.makeBasic().setLaunchDisplayId(displayId)
+            val home = Intent(Intent.ACTION_MAIN)
+                .addCategory(Intent.CATEGORY_HOME)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            startActivity(home, opts.toBundle())
+        } catch (_: Exception) {
+            performGlobalAction(GLOBAL_ACTION_HOME)
         }
     }
 
@@ -385,12 +427,20 @@ class RemoteAccessibilityService : AccessibilityService() {
         hideCursorNow()
         main.removeCallbacksAndMessages(focusRecoverToken)
         if (ring?.visibility == View.VISIBLE) {
-            moveVirtual(dir, true)
-            return
+            if (ringDisplayId == activeDisplayId) {
+                moveVirtual(dir, true)
+                return
+            } else {
+                removeRing()
+            }
         }
-        val beforeNode = rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        val targetId = activeDisplayId
+        val beforeNode = activeDisplayRoot()?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
         val beforeRect = beforeNode?.let { Rect().apply { it.getBoundsInScreen(this) } }
-        if (!sendPcKey(keyCode)) {
+        if (!sendPcKey(keyCode) {
+                main.removeCallbacksAndMessages(focusRecoverToken)
+                if (activeDisplayId == targetId) dpad(dir)
+            }) {
             dpad(dir)
             return
         }
@@ -400,7 +450,7 @@ class RemoteAccessibilityService : AccessibilityService() {
     }
 
     private fun recoverFocusIfStuck(dir: Int, beforeNode: AccessibilityNodeInfo?, beforeRect: Rect?) {
-        val root = rootInActiveWindow ?: return
+        val root = activeDisplayRoot() ?: return
         val afterNode = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
         val direction = when (dir) {
             0 -> View.FOCUS_UP
@@ -442,8 +492,8 @@ class RemoteAccessibilityService : AccessibilityService() {
 
         val all = ArrayList<Cand>()
         collect(root, all, 0)
-        val m = resources.displayMetrics
-        val screenArea = m.widthPixels.toFloat() * m.heightPixels
+        val sz = activeDisplaySize()
+        val screenArea = sz.x.toFloat() * sz.y
         val small = all.filter { it.rect.width().toFloat() * it.rect.height() < screenArea * 0.7f }
         val focusables = small.filter { it.node.isFocusable && it.node.isVisibleToUser }
         val geom = nearestInDirection(focusables, afterRect, dir)
@@ -484,15 +534,17 @@ class RemoteAccessibilityService : AccessibilityService() {
             ?.first
     }
 
-    private fun sendPcKey(keyCode: Int): Boolean {
-        if (RemoteKeyboardService.isSelected(this)) {
+    private fun sendPcKey(keyCode: Int, onFailed: (() -> Unit)? = null): Boolean {
+        val targetId = activeDisplayId
+        val canUseIme = targetId == Display.DEFAULT_DISPLAY || focusedDisplayId() == targetId
+        if (canUseIme && RemoteKeyboardService.isSelected(this)) {
             val ime = RemoteKeyboardService.instance
             if (ime != null && ime.sendPcKey(keyCode)) {
                 removeRing()
                 return true
             }
         }
-        if (ShizukuBridge.sendKey(keyCode)) {
+        if (ShizukuBridge.sendKey(keyCode, targetId, onFailed)) {
             removeRing()
             return true
         }
@@ -532,7 +584,7 @@ class RemoteAccessibilityService : AccessibilityService() {
         }
         scheduleIfNeeded(900L) { amDispatchMedia(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE) }
         scheduleIfNeeded(1250L) {
-            val focused = rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+            val focused = activeDisplayRoot()?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
             if (focused?.isEditable != true) {
                 sendPcKey(KeyEvent.KEYCODE_SPACE)
             }
@@ -565,7 +617,7 @@ class RemoteAccessibilityService : AccessibilityService() {
             }
             scheduleIfUnchanged(850L) { amDispatchMedia(KeyEvent.KEYCODE_MEDIA_PAUSE) }
             scheduleIfUnchanged(1150L) {
-                val focused = rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                val focused = activeDisplayRoot()?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
                 if (focused?.isEditable != true) {
                     sendPcKey(KeyEvent.KEYCODE_SPACE)
                 }
@@ -630,7 +682,7 @@ class RemoteAccessibilityService : AccessibilityService() {
      * dir: 0 arriba, 1 abajo, 2 izquierda, 3 derecha, 4 centro (OK).
      */
     private fun dpad(dir: Int) {
-        if (Build.VERSION.SDK_INT >= 33) {
+        if (Build.VERSION.SDK_INT >= 33 && activeDisplayId == Display.DEFAULT_DISPLAY) {
             val action = when (dir) {
                 0 -> GLOBAL_ACTION_DPAD_UP
                 1 -> GLOBAL_ACTION_DPAD_DOWN
@@ -664,7 +716,7 @@ class RemoteAccessibilityService : AccessibilityService() {
      * propio resaltado. Devuelve false si no hay foco y entonces se usa el recuadro.
      */
     private fun moveNative(dir: Int): Boolean {
-        val root = rootInActiveWindow ?: return false
+        val root = activeDisplayRoot() ?: return false
         val current = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return false
         val direction = when (dir) {
             0 -> View.FOCUS_UP
@@ -684,11 +736,11 @@ class RemoteAccessibilityService : AccessibilityService() {
     }
 
     private fun moveVirtual(dir: Int, retry: Boolean) {
-        val root = rootInActiveWindow ?: return
+        val root = activeDisplayRoot() ?: return
         val all = ArrayList<Cand>()
         collect(root, all, 0)
-        val m = resources.displayMetrics
-        val screenArea = m.widthPixels.toFloat() * m.heightPixels
+        val sz = activeDisplaySize()
+        val screenArea = sz.x.toFloat() * sz.y
         var list: List<Cand> = all.filter { it.rect.width().toFloat() * it.rect.height() < screenArea * 0.7f }
         val focusables = list.filter { it.node.isFocusable }
         val ringOnNonFocusable = ringBounds != null && list.any { it.rect == ringBounds } && focusables.none { it.rect == ringBounds }
@@ -781,8 +833,8 @@ class RemoteAccessibilityService : AccessibilityService() {
     /** OK: pulsa el elemento marcado; si no se puede, toca en su centro. */
     private fun okPress() {
         val r = ringBounds
-        if (r != null && ring?.visibility == View.VISIBLE) {
-            val root = rootInActiveWindow
+        if (r != null && ring?.visibility == View.VISIBLE && ringDisplayId == activeDisplayId) {
+            val root = activeDisplayRoot()
             if (root != null) {
                 val all = ArrayList<Cand>()
                 collect(root, all, 0)
@@ -799,7 +851,7 @@ class RemoteAccessibilityService : AccessibilityService() {
             return
         }
         // Sin recuadro: se usa el elemento con foco
-        val root = rootInActiveWindow
+        val root = activeDisplayRoot()
         val focused = root?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
             ?: root?.findFocus(AccessibilityNodeInfo.FOCUS_ACCESSIBILITY)
         if (focused != null) {
@@ -827,30 +879,115 @@ class RemoteAccessibilityService : AccessibilityService() {
     }
 
     private fun showRing(r: Rect) {
+        val targetDisplay = activeDisplay()
+        val targetId = targetDisplay?.displayId ?: Display.DEFAULT_DISPLAY
+        if (targetId != ringDisplayId) {
+            removeRing()
+        }
         ringBounds = r
-        val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         val existing = ring
         val lp = ringLp
         if (existing == null || lp == null) {
-            val view = RingView(this)
-            val params = WindowManager.LayoutParams(
-                r.width(), r.height(),
-                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
-                PixelFormat.TRANSLUCENT
-            )
-            params.gravity = Gravity.TOP or Gravity.START
-            params.x = r.left
-            params.y = r.top
-            try {
-                wm.addView(view, params)
-                ring = view
-                ringLp = params
-            } catch (e: Exception) {
-                return
+            if (targetId == Display.DEFAULT_DISPLAY || targetDisplay == null) {
+                val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+                val view = RingView(this)
+                val params = WindowManager.LayoutParams(
+                    r.width(), r.height(),
+                    WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                        WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                        WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                    PixelFormat.TRANSLUCENT
+                ).apply {
+                    gravity = Gravity.TOP or Gravity.START
+                    x = r.left
+                    y = r.top
+                }
+                try {
+                    wm.addView(view, params)
+                    ring = view
+                    ringLp = params
+                    ringWm = wm
+                    ringPresentation = null
+                    ringDisplayId = targetId
+                } catch (e: Exception) {
+                    return
+                }
+            } else {
+                var added = false
+                for ((wm, ctx, type, _) in buildOverlayCandidates(targetDisplay)) {
+                    val view = RingView(ctx)
+                    val params = WindowManager.LayoutParams(
+                        r.width(), r.height(),
+                        type,
+                        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                            WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                            WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                        PixelFormat.TRANSLUCENT
+                    ).apply {
+                        gravity = Gravity.TOP or Gravity.START
+                        x = r.left
+                        y = r.top
+                    }
+                    try {
+                        wm.addView(view, params)
+                        ring = view
+                        ringLp = params
+                        ringWm = wm
+                        ringPresentation = null
+                        ringDisplayId = targetId
+                        added = true
+                        break
+                    } catch (_: Exception) {
+                    }
+                }
+                if (!added) {
+                    val presTypes = listOf(
+                        WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                        WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                        null
+                    )
+                    for (pType in presTypes) {
+                        try {
+                            val base = if (pType == WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY) this else (applicationContext ?: this)
+                            val pres = object : Presentation(base, targetDisplay, android.R.style.Theme_Translucent_NoTitleBar_Fullscreen) {}
+                            val view = RingView(pres.context)
+                            val win = pres.window
+                            if (win != null) {
+                                if (pType != null) win.setType(pType)
+                                win.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+                                win.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+                                win.addFlags(
+                                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                                        WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                                        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                                        WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+                                )
+                                win.setGravity(Gravity.TOP or Gravity.START)
+                            }
+                            pres.setContentView(view)
+                            pres.show()
+                            if (win != null) {
+                                win.setLayout(r.width(), r.height())
+                                win.attributes = win.attributes.apply {
+                                    x = r.left
+                                    y = r.top
+                                }
+                            }
+                            ring = view
+                            ringLp = win?.attributes
+                            ringWm = null
+                            ringPresentation = pres
+                            ringDisplayId = targetId
+                            added = true
+                            break
+                        } catch (_: Exception) {
+                        }
+                    }
+                }
+                if (!added) return
             }
         } else {
             lp.width = r.width()
@@ -858,25 +995,44 @@ class RemoteAccessibilityService : AccessibilityService() {
             lp.x = r.left
             lp.y = r.top
             try {
-                wm.updateViewLayout(existing, lp)
+                val pres = ringPresentation
+                if (pres != null) {
+                    pres.window?.setLayout(r.width(), r.height())
+                    pres.window?.attributes = lp
+                } else {
+                    (ringWm ?: (getSystemService(Context.WINDOW_SERVICE) as WindowManager)).updateViewLayout(existing, lp)
+                }
             } catch (e: Exception) {
             }
         }
         ring?.visibility = View.VISIBLE
+        ringPresentation?.window?.decorView?.visibility = View.VISIBLE
         ring?.invalidate()
         main.removeCallbacks(hideRing)
         main.postDelayed(hideRing, 10000)
     }
 
     private fun removeRing() {
-        val view = ring ?: return
-        try {
-            (getSystemService(Context.WINDOW_SERVICE) as WindowManager).removeView(view)
-        } catch (e: Exception) {
-        }
+        val pres = ringPresentation
+        ringPresentation = null
+        val view = ring
         ring = null
         ringLp = null
+        val wm = ringWm ?: (getSystemService(Context.WINDOW_SERVICE) as WindowManager)
+        ringWm = null
+        ringDisplayId = Display.DEFAULT_DISPLAY
         ringBounds = null
+        if (pres != null) {
+            try {
+                pres.dismiss()
+            } catch (_: Exception) {
+            }
+        } else if (view != null) {
+            try {
+                wm.removeView(view)
+            } catch (_: Exception) {
+            }
+        }
     }
 
     // ---------- Encender / apagar ----------
@@ -932,7 +1088,7 @@ class RemoteAccessibilityService : AccessibilityService() {
     }
 
     private fun backspace() {
-        val node = rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return
+        val node = activeDisplayRoot()?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return
         val current = if (node.isShowingHintText) "" else (node.text?.toString() ?: "")
         if (current.isEmpty()) return
         val args = Bundle()
@@ -941,13 +1097,13 @@ class RemoteAccessibilityService : AccessibilityService() {
     }
 
     private fun enter() {
-        val node = rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        val node = activeDisplayRoot()?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
         val ok = node?.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id) ?: false
         if (!ok) dpad(4)
     }
 
     private fun typeText(text: String) {
-        val node = rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return
+        val node = activeDisplayRoot()?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return
         val current = if (node.isShowingHintText) "" else (node.text?.toString() ?: "")
         val args = Bundle()
         args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, current + text)
@@ -1032,6 +1188,30 @@ class RemoteAccessibilityService : AccessibilityService() {
         }
     }
 
+    private fun activeDisplayRoot(): AccessibilityNodeInfo? {
+        if (activeDisplayId == Display.DEFAULT_DISPLAY) return rootInActiveWindow
+        if (Build.VERSION.SDK_INT >= 30) {
+            try {
+                val list = windowsOnAllDisplays.get(activeDisplayId)
+                if (!list.isNullOrEmpty()) {
+                    val appWins = list.filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
+                    val candidates = appWins.ifEmpty { list }
+                    for (w in candidates) {
+                        if (w.isFocused) w.root?.let { return it }
+                    }
+                    for (w in candidates) {
+                        if (w.isActive) w.root?.let { return it }
+                    }
+                    for (w in candidates.sortedByDescending { it.layer }) {
+                        w.root?.let { return it }
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+        return if (focusedDisplayId() == activeDisplayId) rootInActiveWindow else null
+    }
+
     private fun useKernelUhid(displayId: Int = activeDisplayId): Boolean =
         displayId == Display.DEFAULT_DISPLAY && ShizukuBridge.isUhidReady()
 
@@ -1061,16 +1241,22 @@ class RemoteAccessibilityService : AccessibilityService() {
 
     private val shizukuOverlayBlockedUntil = mutableMapOf<Int, Long>()
 
-    private fun selectDisplayByIndex(index: Int) {
+    private fun selectDisplayByIndex(arg: String) {
+        val parts = arg.split(":")
+        val index = parts.getOrNull(0)?.toIntOrNull() ?: 0
+        val revealCursor = parts.getOrNull(1) != "0"
         val displays = allDisplays()
         if (displays.isEmpty()) return
         val target = displays[index.coerceIn(0, displays.lastIndex)]
         manualDisplaySelected = true
         failedOverlayMethods.remove(target.displayId)
         shizukuOverlayBlockedUntil.remove(target.displayId)
+        if (ringDisplayId != target.displayId) removeRing()
         switchActiveDisplay(target, recenter = target.displayId != activeDisplayId)
         lastPointerMove = System.currentTimeMillis()
-        if (useKernelUhid(target.displayId)) {
+        if (!revealCursor) {
+            hideCursorNow()
+        } else if (useKernelUhid(target.displayId)) {
             hideOverlayKeepActive()
         } else {
             showCursor()
@@ -1084,6 +1270,77 @@ class RemoteAccessibilityService : AccessibilityService() {
         val type: Int,
         val tag: String
     )
+
+    private fun buildOverlayCandidates(display: Display): List<OverlayCandidate> {
+        val attempts = mutableListOf<OverlayCandidate>()
+        if (display.displayId == Display.DEFAULT_DISPLAY) {
+            val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+            attempts.add(OverlayCandidate(wm, this, WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY, "A11y"))
+            return attempts
+        }
+        val appCtx = applicationContext ?: this
+        val a11yType = WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
+        val appType = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+
+        // 1. TYPE_ACCESSIBILITY_OVERLAY primero (no requiere SYSTEM_ALERT_WINDOW y tiene capa más alta)
+        if (Build.VERSION.SDK_INT >= 31) {
+            try {
+                val winCtx = createWindowContext(display, a11yType, null)
+                winCtx.getSystemService(WindowManager::class.java)?.let { wm ->
+                    attempts.add(OverlayCandidate(wm, winCtx, a11yType, "A11yWin"))
+                }
+            } catch (_: Exception) {
+            }
+        }
+        try {
+            val dCtx = createDisplayContext(display)
+            if (Build.VERSION.SDK_INT >= 30) {
+                try {
+                    val winCtx = dCtx.createWindowContext(a11yType, null)
+                    winCtx.getSystemService(WindowManager::class.java)?.let { wm ->
+                        attempts.add(OverlayCandidate(wm, winCtx, a11yType, "A11yDispWin"))
+                    }
+                } catch (_: Exception) {
+                }
+            }
+            dCtx.getSystemService(WindowManager::class.java)?.let { wm ->
+                attempts.add(OverlayCandidate(wm, dCtx, a11yType, "A11yDisp"))
+            }
+        } catch (_: Exception) {
+        }
+
+        // 2. TYPE_APPLICATION_OVERLAY con el contexto del servicio y de la app
+        if (Build.VERSION.SDK_INT >= 31) {
+            for ((baseTag, base) in listOf("AppWin" to this, "AppWinCtx" to appCtx)) {
+                try {
+                    val winCtx = base.createWindowContext(display, appType, null)
+                    winCtx.getSystemService(WindowManager::class.java)?.let { wm ->
+                        attempts.add(OverlayCandidate(wm, winCtx, appType, baseTag))
+                    }
+                } catch (_: Exception) {
+                }
+            }
+        }
+        for ((dTag, base) in listOf("AppDisp" to appCtx, "AppSvcDisp" to this)) {
+            try {
+                val displayCtx = base.createDisplayContext(display)
+                if (Build.VERSION.SDK_INT >= 30) {
+                    try {
+                        val winCtx = displayCtx.createWindowContext(appType, null)
+                        winCtx.getSystemService(WindowManager::class.java)?.let { wm ->
+                            attempts.add(OverlayCandidate(wm, winCtx, appType, "${dTag}Win"))
+                        }
+                    } catch (_: Exception) {
+                    }
+                }
+                displayCtx.getSystemService(WindowManager::class.java)?.let { wm ->
+                    attempts.add(OverlayCandidate(wm, displayCtx, appType, dTag))
+                }
+            } catch (_: Exception) {
+            }
+        }
+        return attempts
+    }
 
     private fun scheduleVerifyOverlay(targetDisplayId: Int, tag: String) {
         if (targetDisplayId == Display.DEFAULT_DISPLAY) return
@@ -1113,73 +1370,7 @@ class RemoteAccessibilityService : AccessibilityService() {
         val posX = (x + 2).coerceIn(0, (sz.x - 4).coerceAtLeast(0))
         val posY = (y + 2).coerceIn(0, (sz.y - 4).coerceAtLeast(0))
         val failed = failedOverlayMethods[display.displayId].orEmpty()
-        val attempts = mutableListOf<OverlayCandidate>()
-        if (display.displayId == Display.DEFAULT_DISPLAY) {
-            val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
-            attempts.add(OverlayCandidate(wm, this, WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY, "A11y"))
-        } else {
-            val appCtx = applicationContext ?: this
-            val a11yType = WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
-            val appType = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-
-            // 1. TYPE_ACCESSIBILITY_OVERLAY primero (no requiere SYSTEM_ALERT_WINDOW y tiene capa más alta)
-            if (Build.VERSION.SDK_INT >= 31) {
-                try {
-                    val winCtx = createWindowContext(display, a11yType, null)
-                    winCtx.getSystemService(WindowManager::class.java)?.let { wm ->
-                        attempts.add(OverlayCandidate(wm, winCtx, a11yType, "A11yWin"))
-                    }
-                } catch (_: Exception) {
-                }
-            }
-            try {
-                val dCtx = createDisplayContext(display)
-                if (Build.VERSION.SDK_INT >= 30) {
-                    try {
-                        val winCtx = dCtx.createWindowContext(a11yType, null)
-                        winCtx.getSystemService(WindowManager::class.java)?.let { wm ->
-                            attempts.add(OverlayCandidate(wm, winCtx, a11yType, "A11yDispWin"))
-                        }
-                    } catch (_: Exception) {
-                    }
-                }
-                dCtx.getSystemService(WindowManager::class.java)?.let { wm ->
-                    attempts.add(OverlayCandidate(wm, dCtx, a11yType, "A11yDisp"))
-                }
-            } catch (_: Exception) {
-            }
-
-            // 2. TYPE_APPLICATION_OVERLAY con el contexto del servicio y de la app
-            if (Build.VERSION.SDK_INT >= 31) {
-                for ((baseTag, base) in listOf("AppWin" to this, "AppWinCtx" to appCtx)) {
-                    try {
-                        val winCtx = base.createWindowContext(display, appType, null)
-                        winCtx.getSystemService(WindowManager::class.java)?.let { wm ->
-                            attempts.add(OverlayCandidate(wm, winCtx, appType, baseTag))
-                        }
-                    } catch (_: Exception) {
-                    }
-                }
-            }
-            for ((dTag, base) in listOf("AppDisp" to appCtx, "AppSvcDisp" to this)) {
-                try {
-                    val displayCtx = base.createDisplayContext(display)
-                    if (Build.VERSION.SDK_INT >= 30) {
-                        try {
-                            val winCtx = displayCtx.createWindowContext(appType, null)
-                            winCtx.getSystemService(WindowManager::class.java)?.let { wm ->
-                                attempts.add(OverlayCandidate(wm, winCtx, appType, "${dTag}Win"))
-                            }
-                        } catch (_: Exception) {
-                        }
-                    }
-                    displayCtx.getSystemService(WindowManager::class.java)?.let { wm ->
-                        attempts.add(OverlayCandidate(wm, displayCtx, appType, dTag))
-                    }
-                } catch (_: Exception) {
-                }
-            }
-        }
+        val attempts = buildOverlayCandidates(display)
 
         var lastErr = lastOverlayError
         for ((wm, ctx, type, tag) in attempts) {

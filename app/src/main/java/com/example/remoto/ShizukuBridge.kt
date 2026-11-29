@@ -182,7 +182,7 @@ object ShizukuBridge {
         val a = args ?: Shizuku.UserServiceArgs(ComponentName(ctx, ShizukuInputService::class.java))
             .daemon(false)
             .processNameSuffix("shizuku_input")
-            .version(7)
+            .version(8)
             .debuggable(BuildConfig.DEBUG)
             .also { args = it }
         try {
@@ -308,12 +308,24 @@ object ShizukuBridge {
         }
     }
 
-    fun sendKey(keyCode: Int): Boolean {
+    fun sendKey(
+        keyCode: Int,
+        displayId: Int = android.view.Display.DEFAULT_DISPLAY,
+        onFailed: (() -> Unit)? = null
+    ): Boolean {
         val s = service ?: return false
         io.execute {
-            try {
-                s.sendKey(keyCode)
+            val ok = try {
+                if (displayId == android.view.Display.DEFAULT_DISPLAY) {
+                    s.sendKey(keyCode)
+                } else {
+                    s.sendKeyOnDisplay(keyCode, displayId)
+                }
             } catch (_: Throwable) {
+                false
+            }
+            if (!ok && onFailed != null) {
+                main.post { onFailed() }
             }
         }
         return true

@@ -35,6 +35,7 @@ import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -82,7 +83,7 @@ fun RemoteScreen(
     activeDisplayIndex: Int = 0,
     secondaryOverlayBlocked: Boolean = false,
     displayNote: String = "",
-    onSelectDisplay: (Int) -> Unit = {},
+    onSelectDisplay: (Int, Boolean) -> Unit = { _, _ -> },
     onHideMouse: () -> Unit = {},
     onKeyboard: () -> Unit,
     onBluetooth: () -> Unit,
@@ -178,37 +179,42 @@ fun RemoteScreen(
             }
 
             // Cruceta o panel táctil (en el mismo lugar)
-            if (touchpad) {
-                Column(Modifier.width(rowW.dp).height(pad.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    if (displayCount > 1) {
-                        Row(
-                            Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            for (i in 0 until displayCount) {
-                                val selected = i == activeDisplayIndex
-                                Box(
-                                    Modifier
-                                        .weight(1f)
-                                        .heightIn(min = 34.dp)
-                                        .clip(RoundedCornerShape(12.dp))
-                                        .background(if (selected) Color(0xFF1E88E5) else Btn)
-                                        .clickable { onSelectDisplay(i) }
-                                        .padding(horizontal = 8.dp, vertical = 6.dp),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Text(
-                                        if (i == 0) "Pantalla 1 (Tel)" else "Pantalla ${i + 1}",
-                                        color = if (selected) Color.White else Ico,
-                                        fontSize = 12.sp,
-                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
-                                        maxLines = 1
-                                    )
-                                }
+            Column(
+                Modifier.width(rowW.dp).height(pad.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                if (displayCount > 1) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        for (i in 0 until displayCount) {
+                            val selected = i == activeDisplayIndex
+                            Box(
+                                Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 34.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(if (selected) Color(0xFF1E88E5) else Btn)
+                                    .testTag("display_tab_$i")
+                                    .clickable { onSelectDisplay(i, touchpad) }
+                                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    if (i == 0) "Pantalla 1 (Tel)" else "Pantalla ${i + 1}",
+                                    color = if (selected) Color.White else Ico,
+                                    fontSize = 12.sp,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                                    maxLines = 1
+                                )
                             }
                         }
                     }
+                }
+                if (touchpad) {
                     if (secondaryOverlayBlocked) {
                         Text(
                             if (displayNote.isNotEmpty())
@@ -230,9 +236,23 @@ fun RemoteScreen(
                         )
                     }
                     TouchpadArea(controller, settings, Modifier.weight(1f).fillMaxWidth())
+                } else {
+                    if (displayCount > 1) {
+                        val dpadNote = if (activeDisplayIndex > 0) {
+                            "Flechas y botones en Pantalla ${activeDisplayIndex + 1}"
+                        } else {
+                            "Flechas y botones en Tel · Toca Pantalla 2 para controlar scrcpy"
+                        }
+                        Text(dpadNote, color = Color(0xFFA0A8B8), fontSize = 12.sp, maxLines = 1)
+                    }
+                    BoxWithConstraints(
+                        Modifier.weight(1f).fillMaxWidth(),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        val dpadSize = minOf(maxWidth, maxHeight)
+                        DPad(dpadSize, controller)
+                    }
                 }
-            } else {
-                DPad(pad.dp, controller)
             }
             Spacer(Modifier.height(4.dp))
         }

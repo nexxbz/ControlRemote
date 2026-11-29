@@ -232,7 +232,7 @@ fun App(
                 activeDisplayIndex = hybrid.activeDisplayIndex,
                 secondaryOverlayBlocked = hybrid.secondaryOverlayBlocked,
                 displayNote = hybrid.displayNote,
-                onSelectDisplay = { hybrid.selectDisplay(it) },
+                onSelectDisplay = { idx, showCursor -> hybrid.selectDisplay(idx, showCursor) },
                 onHideMouse = { hybrid.hideMouse() },
                 onKeyboard = { showKeyboard = true },
                 onBluetooth = {
