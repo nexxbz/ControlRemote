@@ -109,6 +109,8 @@ class RemoteAccessibilityService : AccessibilityService() {
     }
     private var cpuLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
+    private var clientCpuLock: PowerManager.WakeLock? = null
+    private var clientWifiLock: WifiManager.WifiLock? = null
     private val releaseAwake = Runnable { releaseAwakeLocks() }
 
     override fun onServiceConnected() {
@@ -138,6 +140,7 @@ class RemoteAccessibilityService : AccessibilityService() {
 
     private fun shutdown() {
         releaseAwakeLocks()
+        releaseClientLocks()
         try {
             displayListener?.let {
                 (getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager)?.unregisterDisplayListener(it)
@@ -266,7 +269,9 @@ class RemoteAccessibilityService : AccessibilityService() {
     private fun handleClient(client: Socket) {
         var outRef: OutputStream? = null
         try {
-            client.soTimeout = 10000
+            client.tcpNoDelay = true
+            client.keepAlive = true
+            client.soTimeout = 5000
             val reader = BufferedReader(InputStreamReader(client.getInputStream(), Charsets.UTF_8))
             val out = client.getOutputStream()
             val hello = reader.readLine() ?: return
@@ -280,15 +285,28 @@ class RemoteAccessibilityService : AccessibilityService() {
             out.flush()
             outRef = out
             clients.add(out)
+            acquireClientLocks()
             main.post { notifyDisplayState() }
             client.soTimeout = 0
             while (true) {
                 val line = reader.readLine() ?: break
+                if (line == "PING:") {
+                    try {
+                        synchronized(out) {
+                            out.write("PONG\n".toByteArray())
+                            out.flush()
+                        }
+                    } catch (_: Exception) {
+                        break
+                    }
+                    continue
+                }
                 main.post { execute(line) }
             }
         } catch (e: Exception) {
         } finally {
             outRef?.let { clients.remove(it) }
+            if (clients.isEmpty()) releaseClientLocks()
             try {
                 client.close()
             } catch (e: Exception) {
@@ -826,8 +844,53 @@ class RemoteAccessibilityService : AccessibilityService() {
         releaseAwakeLocks()
     }
 
+    @Suppress("DEPRECATION")
+    private fun acquireClientLocks() {
+        try {
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            if (clientCpuLock == null) {
+                clientCpuLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "controlremoto:client_cpu")
+                    .apply { setReferenceCounted(false) }
+            }
+            if (clientCpuLock?.isHeld == false) clientCpuLock?.acquire(6 * 60 * 60 * 1000L)
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+            if (clientWifiLock == null) {
+                val mode = if (Build.VERSION.SDK_INT >= 29) {
+                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                } else {
+                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                }
+                clientWifiLock = wm.createWifiLock(mode, "controlremoto:client_wifi")
+                    .apply { setReferenceCounted(false) }
+            }
+            if (clientWifiLock?.isHeld == false) clientWifiLock?.acquire()
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun releaseClientLocks() {
+        try {
+            if (clientCpuLock?.isHeld == true) clientCpuLock?.release()
+            if (clientWifiLock?.isHeld == true) clientWifiLock?.release()
+        } catch (_: Exception) {
+        }
+    }
+
     private fun backspace() {
-        val node = activeDisplayRoot()?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return
+        val targetId = activeDisplayId
+        val canUseIme = targetId == Display.DEFAULT_DISPLAY || focusedDisplayId() == targetId
+        if (canUseIme && RemoteKeyboardService.isSelected(this)) {
+            if (RemoteKeyboardService.instance?.backspace() == true) return
+        }
+        if (ShizukuBridge.sendKey(KeyEvent.KEYCODE_DEL, targetId) { tryAccessibilityBackspace() }) return
+        tryAccessibilityBackspace()
+    }
+
+    private fun tryAccessibilityBackspace() {
+        val root = activeDisplayRoot() ?: return
+        val node = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+            ?: root.findFocus(AccessibilityNodeInfo.FOCUS_ACCESSIBILITY)
+            ?: return
         val current = if (node.isShowingHintText) "" else (node.text?.toString() ?: "")
         if (current.isEmpty()) return
         val args = Bundle()
@@ -842,7 +905,21 @@ class RemoteAccessibilityService : AccessibilityService() {
     }
 
     private fun typeText(text: String) {
-        val node = activeDisplayRoot()?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return
+        if (text.isEmpty()) return
+        val targetId = activeDisplayId
+        val canUseIme = targetId == Display.DEFAULT_DISPLAY || focusedDisplayId() == targetId
+        if (canUseIme && RemoteKeyboardService.isSelected(this)) {
+            if (RemoteKeyboardService.instance?.commitText(text) == true) return
+        }
+        if (ShizukuBridge.sendText(text, targetId) { tryAccessibilitySetText(text) }) return
+        tryAccessibilitySetText(text)
+    }
+
+    private fun tryAccessibilitySetText(text: String) {
+        val root = activeDisplayRoot() ?: return
+        val node = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+            ?: root.findFocus(AccessibilityNodeInfo.FOCUS_ACCESSIBILITY)
+            ?: return
         val current = if (node.isShowingHintText) "" else (node.text?.toString() ?: "")
         val args = Bundle()
         args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, current + text)

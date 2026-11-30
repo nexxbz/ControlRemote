@@ -588,6 +588,32 @@ class ShizukuInputService : IShizukuInput.Stub() {
         return ok1 && ok2
     }
 
+    private val virtualKcm: KeyCharacterMap by lazy {
+        KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD)
+    }
+
+    override fun sendTextOnDisplay(text: String, displayId: Int): Boolean {
+        if (text.isEmpty()) return true
+        var events = virtualKcm.getEvents(text.toCharArray())
+        if (events == null) {
+            val normalized = java.text.Normalizer.normalize(text, java.text.Normalizer.Form.NFD)
+                .replace(Regex("\\p{InCombiningDiacriticalMarks}+"), "")
+            events = virtualKcm.getEvents(normalized.toCharArray())
+        }
+        if (events == null || events.isEmpty()) return false
+        var ok = true
+        for (ev in events) {
+            if (displayId != Display.DEFAULT_DISPLAY && displayId >= 0) {
+                try {
+                    setDisplayIdMethod?.invoke(ev, displayId)
+                } catch (_: Throwable) {
+                }
+            }
+            if (!injectEvent(ev)) ok = false
+        }
+        return ok
+    }
+
     override fun destroy() {
         uhidActive = false
         cursorHandler.post {

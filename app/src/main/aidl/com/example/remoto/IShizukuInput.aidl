@@ -10,6 +10,7 @@ interface IShizukuInput {
     boolean dragMouse(int displayId, float x, float y, int action);
     boolean sendKey(int keyCode);
     boolean sendKeyOnDisplay(int keyCode, int displayId);
+    boolean sendTextOnDisplay(String text, int displayId);
     boolean showOverlayCursor(int displayId, int x, int y);
     void hideOverlayCursor();
     String getOverlayStatus();

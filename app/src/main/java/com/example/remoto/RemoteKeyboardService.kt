@@ -90,6 +90,21 @@ class RemoteKeyboardService : InputMethodService() {
         return true
     }
 
+    fun commitText(text: String): Boolean {
+        val ic = currentInputConnection ?: return false
+        pendingUp?.let {
+            main.removeCallbacks(it)
+            it.run()
+        }
+        return ic.commitText(text, 1)
+    }
+
+    fun backspace(): Boolean {
+        if (sendPcKey(KeyEvent.KEYCODE_DEL)) return true
+        val ic = currentInputConnection ?: return false
+        return ic.deleteSurroundingText(1, 0)
+    }
+
     companion object {
         @Volatile
         var instance: RemoteKeyboardService? = null

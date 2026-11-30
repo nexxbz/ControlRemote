@@ -34,6 +34,7 @@ object ShizukuBridge {
 
     private val main = Handler(Looper.getMainLooper())
     private val io = Executors.newSingleThreadExecutor()
+    private val overlayIo = Executors.newSingleThreadExecutor()
     private var initialized = false
     private var appContext: Context? = null
     private var service: IShizukuInput? = null
@@ -71,7 +72,7 @@ object ShizukuBridge {
             val s = IShizukuInput.Stub.asInterface(binder)
             service = s
             val pkg = appContext?.packageName
-            io.execute {
+            overlayIo.execute {
                 if (pkg != null) {
                     try { s.grantOverlayPermission(pkg) } catch (_: Throwable) {}
                 }
@@ -182,7 +183,7 @@ object ShizukuBridge {
         val a = args ?: Shizuku.UserServiceArgs(ComponentName(ctx, ShizukuInputService::class.java))
             .daemon(false)
             .processNameSuffix("shizuku_input")
-            .version(8)
+            .version(9)
             .debuggable(BuildConfig.DEBUG)
             .also { args = it }
         try {
@@ -263,7 +264,7 @@ object ShizukuBridge {
         pendingOverlay = Triple(displayId, x, y)
         if (overlayRunning) return true
         overlayRunning = true
-        io.execute {
+        overlayIo.execute {
             while (true) {
                 val target = pendingOverlay ?: break
                 pendingOverlay = null
@@ -291,7 +292,7 @@ object ShizukuBridge {
 
     fun getOverlayStatusAsync(onResult: (String) -> Unit) {
         val s = service ?: return
-        io.execute {
+        overlayIo.execute {
             val status = try { s.overlayStatus ?: "" } catch (_: Throwable) { "" }
             main.post { onResult(status) }
         }
@@ -300,7 +301,7 @@ object ShizukuBridge {
     fun hideOverlayCursor() {
         pendingOverlay = null
         val s = service ?: return
-        io.execute {
+        overlayIo.execute {
             try {
                 s.hideOverlayCursor()
             } catch (_: Throwable) {
@@ -321,6 +322,25 @@ object ShizukuBridge {
                 } else {
                     s.sendKeyOnDisplay(keyCode, displayId)
                 }
+            } catch (_: Throwable) {
+                false
+            }
+            if (!ok && onFailed != null) {
+                main.post { onFailed() }
+            }
+        }
+        return true
+    }
+
+    fun sendText(
+        text: String,
+        displayId: Int = android.view.Display.DEFAULT_DISPLAY,
+        onFailed: (() -> Unit)? = null
+    ): Boolean {
+        val s = service ?: return false
+        io.execute {
+            val ok = try {
+                s.sendTextOnDisplay(text, displayId)
             } catch (_: Throwable) {
                 false
             }

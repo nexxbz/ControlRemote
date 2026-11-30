@@ -145,20 +145,24 @@ fun App(
 
     val ownIp = remember(tick) { localIpv4(context) }
 
-    // Búsqueda de teléfonos con la app en la red
-    DisposableEffect(tick) {
-        val d = WifiDiscovery(
-            context,
-            onFound = { p ->
-                if (p.host != ownIp) {
-                    val i = discovered.indexOfFirst { it.name == p.name }
-                    if (i >= 0) discovered[i] = p else discovered.add(p)
-                }
-            },
-            onLost = { name -> discovered.removeAll { it.name == name } }
-        )
-        d.start()
-        onDispose { d.stop() }
+    // Búsqueda de teléfonos con la app en la red (se pausa en la pantalla de control para reducir latencia wifi)
+    DisposableEffect(tick, screen) {
+        if (screen == Screen.REMOTE) {
+            onDispose {}
+        } else {
+            val d = WifiDiscovery(
+                context,
+                onFound = { p ->
+                    if (p.host != ownIp) {
+                        val i = discovered.indexOfFirst { it.name == p.name }
+                        if (i >= 0) discovered[i] = p else discovered.add(p)
+                    }
+                },
+                onLost = { name -> discovered.removeAll { it.name == name } }
+            )
+            d.start()
+            onDispose { d.stop() }
+        }
     }
 
     val peers = mergePeers(saved, discovered.toList())

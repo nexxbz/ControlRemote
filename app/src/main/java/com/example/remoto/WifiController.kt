@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -69,12 +70,51 @@ class WifiController : RemoteController {
     private var lastPort = CONTROL_PORT
     private var lastPin = ""
     private var infoText = "Conectado"
+    @Volatile
+    private var lastWriteAt = 0L
+    @Volatile
+    private var lastPongAt = 0L
+    @Volatile
+    private var lastPingSentAt = 0L
+    @Volatile
+    private var lastReconnectFailAt = 0L
+    private val moveLock = Any()
+    private var pendingDx = 0
+    private var pendingDy = 0
+    private var moveQueued = false
+    private val keepAliveRunnable = object : Runnable {
+        override fun run() {
+            val host = lastHost ?: return
+            val s = socket
+            val now = SystemClock.uptimeMillis()
+            if (s != null && !s.isClosed) {
+                if (lastPingSentAt > lastPongAt && now - lastPingSentAt > 3000L) {
+                    io.execute {
+                        if (socket === s && lastHost == host) {
+                            closeSocketOnly(s)
+                            if (handshake(host, lastPort, lastPin) == 0) {
+                                main.post { connected = true; status = infoText }
+                            }
+                        }
+                    }
+                } else if (now - lastWriteAt >= 3500L) {
+                    lastPingSentAt = now
+                    io.execute {
+                        if (socket === s) write("PING:")
+                    }
+                }
+            }
+            main.postDelayed(this, 3000L)
+        }
+    }
 
     private fun startReader(s: Socket, reader: BufferedReader) {
         Thread {
             try {
                 while (!s.isClosed) {
                     val line = reader.readLine() ?: break
+                    lastPongAt = SystemClock.uptimeMillis()
+                    if (line == "PONG") continue
                     if (line.startsWith("DISPLAYS:")) {
                         val parts = line.substringAfter("DISPLAYS:").split("|")
                         val count = (parts.getOrNull(0)?.toIntOrNull() ?: 1).coerceAtLeast(1)
@@ -92,8 +132,32 @@ class WifiController : RemoteController {
                     }
                 }
             } catch (_: Exception) {
+            } finally {
+                if (socket === s && lastHost != null) {
+                    closeSocketOnly(s)
+                    val host = lastHost
+                    if (host != null) {
+                        io.execute {
+                            if (socket == null && lastHost == host && handshake(host, lastPort, lastPin) == 0) {
+                                main.post { connected = true; status = infoText }
+                            }
+                        }
+                    }
+                }
             }
         }.apply { isDaemon = true; start() }
+    }
+
+    private fun closeSocketOnly(s: Socket?) {
+        if (s == null) return
+        if (socket === s) {
+            socket = null
+            out = null
+        }
+        try {
+            s.close()
+        } catch (_: Exception) {
+        }
     }
 
     /** 0 = conectado, 1 = PIN incorrecto, 2 = no se pudo / rechazado. Se llama desde el hilo de red. */
@@ -101,9 +165,10 @@ class WifiController : RemoteController {
         closeQuietly()
         return try {
             val s = Socket()
-            s.connect(InetSocketAddress(host, port), 4000)
+            s.connect(InetSocketAddress(host, port), 1500)
             s.tcpNoDelay = true
-            s.soTimeout = 5000
+            s.keepAlive = true
+            s.soTimeout = 2000
             val o = s.getOutputStream()
             o.write("HELLO $pin\n".toByteArray(Charsets.UTF_8))
             o.flush()
@@ -113,6 +178,11 @@ class WifiController : RemoteController {
                 s.soTimeout = 0
                 socket = s
                 out = o
+                val now = SystemClock.uptimeMillis()
+                lastWriteAt = now
+                lastPongAt = now
+                lastPingSentAt = 0L
+                lastReconnectFailAt = 0L
                 val fields = reply.removePrefix("OK").trim().split("|")
                 val sdk = fields.getOrNull(1)?.trim()?.toIntOrNull()
                 val recVer = fields.getOrNull(2)?.trim().orEmpty()
@@ -138,10 +208,15 @@ class WifiController : RemoteController {
         lastHost = host
         lastPort = port
         lastPin = pin
+        lastReconnectFailAt = 0L
+        main.removeCallbacks(keepAliveRunnable)
         io.execute {
             val result = handshake(host, port, pin)
             main.post {
                 connected = result == 0
+                if (result == 0) {
+                    main.postDelayed(keepAliveRunnable, 3000L)
+                }
                 status = when (result) {
                     0 -> infoText
                     1 -> "PIN incorrecto."
@@ -154,6 +229,7 @@ class WifiController : RemoteController {
 
     fun disconnect() {
         lastHost = null
+        main.removeCallbacks(keepAliveRunnable)
         io.execute { closeQuietly() }
         connected = false
         status = "Desconectado"
@@ -161,17 +237,19 @@ class WifiController : RemoteController {
 
     fun stop() {
         lastHost = null
+        main.removeCallbacks(keepAliveRunnable)
         io.execute { closeQuietly() }
         io.shutdown()
     }
 
     private fun closeQuietly() {
-        try {
-            socket?.close()
-        } catch (e: Exception) {
-        }
+        val s = socket
         socket = null
         out = null
+        try {
+            s?.close()
+        } catch (e: Exception) {
+        }
         main.post {
             displayCount = 1
             activeDisplayIndex = 0
@@ -183,8 +261,11 @@ class WifiController : RemoteController {
     private fun write(line: String): Boolean {
         val o = out ?: return false
         return try {
-            o.write((line + "\n").toByteArray(Charsets.UTF_8))
-            o.flush()
+            synchronized(o) {
+                o.write((line + "\n").toByteArray(Charsets.UTF_8))
+                o.flush()
+            }
+            lastWriteAt = SystemClock.uptimeMillis()
             true
         } catch (e: Exception) {
             false
@@ -194,13 +275,19 @@ class WifiController : RemoteController {
     private fun sendLine(line: String) {
         io.execute {
             if (write(line)) return@execute
-            // Conexión caída: se intenta reconectar una vez y reenviar
+            // Conexión caída: se intenta reconectar una vez (con enfriamiento para no encolar demoras)
             val host = lastHost
-            if (host != null && handshake(host, lastPort, lastPin) == 0 && write(line)) {
-                main.post {
-                    connected = true
-                    status = infoText
+            val now = SystemClock.uptimeMillis()
+            if (host != null && now - lastReconnectFailAt >= 1500L) {
+                if (handshake(host, lastPort, lastPin) == 0 && write(line)) {
+                    main.post {
+                        connected = true
+                        status = infoText
+                    }
+                    return@execute
                 }
+                lastReconnectFailAt = SystemClock.uptimeMillis()
+            } else if (host != null) {
                 return@execute
             }
             closeQuietly()
@@ -216,7 +303,43 @@ class WifiController : RemoteController {
 
     override fun send(key: Key) = sendLine("K:${key.name}")
     override fun sendText(text: String) = sendLine("T:" + text.replace("\n", " "))
-    override fun moveMouse(dx: Int, dy: Int) = sendLine("M:$dx,$dy")
+    override fun moveMouse(dx: Int, dy: Int) {
+        if (dx == 0 && dy == 0) return
+        val schedule: Boolean
+        synchronized(moveLock) {
+            pendingDx += dx
+            pendingDy += dy
+            schedule = !moveQueued
+            moveQueued = true
+        }
+        if (schedule) {
+            io.execute {
+                val mx: Int
+                val my: Int
+                synchronized(moveLock) {
+                    mx = pendingDx
+                    my = pendingDy
+                    pendingDx = 0
+                    pendingDy = 0
+                    moveQueued = false
+                }
+                if (mx == 0 && my == 0) return@execute
+                if (write("M:$mx,$my")) return@execute
+                val host = lastHost
+                val now = SystemClock.uptimeMillis()
+                if (host != null && now - lastReconnectFailAt >= 1500L) {
+                    if (handshake(host, lastPort, lastPin) == 0 && write("M:$mx,$my")) {
+                        main.post {
+                            connected = true
+                            status = infoText
+                        }
+                        return@execute
+                    }
+                    lastReconnectFailAt = SystemClock.uptimeMillis()
+                }
+            }
+        }
+    }
     override fun click(right: Boolean) = sendLine(if (right) "C:R" else "C:L")
     override fun scroll(amount: Int) = sendLine("S:$amount")
     override fun drag(start: Boolean) = sendLine(if (start) "D:1" else "D:0")
