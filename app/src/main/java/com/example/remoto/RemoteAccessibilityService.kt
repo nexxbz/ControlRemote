@@ -161,7 +161,7 @@ class RemoteAccessibilityService : AccessibilityService() {
         clients.clear()
         ShizukuBridge.unbind()
         main.removeCallbacksAndMessages(mediaFallbackToken)
-        main.removeCallbacksAndMessages(focusRecoverToken)
+        main.removeCallbacksAndMessages(moveVirtualToken)
         main.removeCallbacksAndMessages(verifyOverlayToken)
         main.post {
             removeCursor()
@@ -426,45 +426,33 @@ class RemoteAccessibilityService : AccessibilityService() {
         }
     }
 
-    private val focusRecoverToken = Any()
+    private val moveVirtualToken = Any()
 
     private fun arrow(dir: Int, keyCode: Int) {
         hideCursorNow()
-        main.removeCallbacksAndMessages(focusRecoverToken)
+        main.removeCallbacksAndMessages(moveVirtualToken)
         val targetId = activeDisplayId
-        val beforeNode = activeDisplayRoot()?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-        val beforeRect = beforeNode?.let { Rect().apply { it.getBoundsInScreen(this) } }
         if (!sendPcKey(keyCode) {
-                main.removeCallbacksAndMessages(focusRecoverToken)
                 if (activeDisplayId == targetId) dpad(dir)
             }) {
             dpad(dir)
-            return
         }
-        main.postAtTime({
-            recoverFocusIfStuck(dir, beforeNode, beforeRect)
-        }, focusRecoverToken, SystemClock.uptimeMillis() + 160L)
     }
 
-    private fun recoverFocusIfStuck(dir: Int, beforeNode: AccessibilityNodeInfo?, beforeRect: Rect?) {
-        val root = activeDisplayRoot() ?: return
-        val afterNode = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return
-        if (beforeNode == null || beforeRect == null || afterNode.isEditable || afterNode.isScrollable || afterNode.rangeInfo != null) return
-        if (afterNode != beforeNode) return
-        val afterRect = Rect()
-        afterNode.getBoundsInScreen(afterRect)
-        if (afterRect != beforeRect) return
-
-        // El evento de teclado no movió el foco desde afterNode: intentamos moverlo al vecino nativo en dir
-        val direction = when (dir) {
-            0 -> View.FOCUS_UP
-            1 -> View.FOCUS_DOWN
-            2 -> View.FOCUS_LEFT
-            else -> View.FOCUS_RIGHT
-        }
-        val next = afterNode.focusSearch(direction)
-        if (next != null && next != afterNode) {
-            next.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+    private fun isStrictDirection(from: Rect, to: Rect, dir: Int): Boolean {
+        if (to.isEmpty || to == from) return false
+        if (to.contains(from) || from.contains(to)) return false
+        val dx = to.exactCenterX() - from.exactCenterX()
+        val dy = to.exactCenterY() - from.exactCenterY()
+        val tolY = minOf(24, from.height() / 3)
+        val tolX = minOf(24, from.width() / 3)
+        val horzOverlap = to.right > from.left && to.left < from.right
+        val vertOverlap = to.bottom > from.top && to.top < from.bottom
+        return when (dir) {
+            0 -> dy < -4f && to.bottom <= from.top + tolY && (horzOverlap || -dy >= abs(dx) * 0.85f)
+            1 -> dy > 4f && to.top >= from.bottom - tolY && (horzOverlap || dy >= abs(dx) * 0.85f)
+            2 -> dx < -4f && to.right <= from.left + tolX && (vertOverlap || -dx >= abs(dy) * 0.85f)
+            else -> dx > 4f && to.left >= from.right - tolX && (vertOverlap || dx >= abs(dy) * 0.85f)
         }
     }
 
@@ -472,8 +460,8 @@ class RemoteAccessibilityService : AccessibilityService() {
         val sx = from.exactCenterX()
         val sy = from.exactCenterY()
         return list
-            .filter { it.rect != from }
-            .mapNotNull { c ->
+            .filter { isStrictDirection(from, it.rect, dir) }
+            .map { c ->
                 val dx = c.rect.exactCenterX() - sx
                 val dy = c.rect.exactCenterY() - sy
                 val primary = when (dir) {
@@ -482,15 +470,12 @@ class RemoteAccessibilityService : AccessibilityService() {
                     2 -> -dx
                     else -> dx
                 }
-                if (primary <= 4f) return@mapNotNull null
                 val perp = if (dir < 2) abs(dx) else abs(dy)
                 val overlaps = if (dir < 2) {
                     c.rect.right > from.left && c.rect.left < from.right
                 } else {
                     c.rect.bottom > from.top && c.rect.top < from.bottom
                 }
-                // Evita que arriba/abajo salten a un botón lateral en la misma fila (y viceversa)
-                if (!overlaps && primary < perp * 0.8f) return@mapNotNull null
                 val weight = if (overlaps) 0.5f else 3f
                 c to (primary + weight * perp)
             }
@@ -498,17 +483,27 @@ class RemoteAccessibilityService : AccessibilityService() {
             ?.first
     }
 
+    private fun canUseImeOnDisplay(targetId: Int): Boolean {
+        if (!RemoteKeyboardService.isSelected(this)) return false
+        val ime = RemoteKeyboardService.instance ?: return false
+        val imeDisplay = ime.currentDisplayId()
+        return if (targetId == Display.DEFAULT_DISPLAY) {
+            imeDisplay == null || imeDisplay == Display.DEFAULT_DISPLAY
+        } else {
+            imeDisplay == targetId || (!ShizukuBridge.isReady() && focusedDisplayId() == targetId)
+        }
+    }
+
     private fun sendPcKey(keyCode: Int, onFailed: (() -> Unit)? = null): Boolean {
         val targetId = activeDisplayId
-        val canUseIme = targetId == Display.DEFAULT_DISPLAY || focusedDisplayId() == targetId
-        if (canUseIme && RemoteKeyboardService.isSelected(this)) {
+        if (ShizukuBridge.sendKey(keyCode, targetId, onFailed)) {
+            return true
+        }
+        if (canUseImeOnDisplay(targetId)) {
             val ime = RemoteKeyboardService.instance
             if (ime != null && ime.sendPcKey(keyCode)) {
                 return true
             }
-        }
-        if (ShizukuBridge.sendKey(keyCode, targetId, onFailed)) {
-            return true
         }
         return false
     }
@@ -680,6 +675,7 @@ class RemoteAccessibilityService : AccessibilityService() {
     private fun moveNative(dir: Int): Boolean {
         val root = activeDisplayRoot() ?: return false
         val current = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return false
+        val curRect = Rect().apply { current.getBoundsInScreen(this) }
         val direction = when (dir) {
             0 -> View.FOCUS_UP
             1 -> View.FOCUS_DOWN
@@ -687,13 +683,13 @@ class RemoteAccessibilityService : AccessibilityService() {
             else -> View.FOCUS_RIGHT
         }
         val next = current.focusSearch(direction)
-        if (next != null && next.performAction(AccessibilityNodeInfo.ACTION_FOCUS)) {
-            return true
+        if (next != null && next != current) {
+            val nextRect = Rect().apply { next.getBoundsInScreen(this) }
+            if (isStrictDirection(curRect, nextRect, dir) && next.performAction(AccessibilityNodeInfo.ACTION_FOCUS)) {
+                return true
+            }
         }
-        // Borde de la lista: se desplaza como lo haría la app
-        val r = Rect()
-        current.getBoundsInScreen(r)
-        return scrollForDirection(root, r, dir)
+        return false
     }
 
     private fun moveVirtual(dir: Int, retry: Boolean) {
@@ -715,7 +711,9 @@ class RemoteAccessibilityService : AccessibilityService() {
 
         val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
         val cur: Rect? = if (focused != null) {
-            Rect().apply { focused.getBoundsInScreen(this) }.takeIf { fr -> focusables.any { it.rect == fr } }
+            Rect().apply { focused.getBoundsInScreen(this) }.takeIf { fr ->
+                !fr.isEmpty && fr.width().toFloat() * fr.height() < screenArea * 0.85f
+            }
         } else {
             focusables.firstOrNull { it.node.isSelected }?.rect
         }
@@ -731,36 +729,47 @@ class RemoteAccessibilityService : AccessibilityService() {
             return
         }
         if (retry && scrollForDirection(root, cur, dir)) {
-            main.postDelayed({ moveVirtual(dir, false) }, 450)
+            main.postAtTime({ moveVirtual(dir, false) }, moveVirtualToken, SystemClock.uptimeMillis() + 450L)
         }
     }
 
     private fun scrollForDirection(root: AccessibilityNodeInfo, cur: Rect, dir: Int): Boolean {
-        val action = when (dir) {
+        val primaryAction = when (dir) {
             0 -> AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_UP.id
             1 -> AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_DOWN.id
             2 -> AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_LEFT.id
             else -> AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_RIGHT.id
         }
+        val genericAction = when (dir) {
+            0, 2 -> AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_BACKWARD.id
+            else -> AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_FORWARD.id
+        }
         var best: AccessibilityNodeInfo? = null
+        var bestAction = primaryAction
         var bestArea = Long.MAX_VALUE
         fun walk(n: AccessibilityNodeInfo?, depth: Int) {
             if (n == null || depth > 40) return
-            if (n.isVisibleToUser && n.isScrollable && n.actionList.any { it.id == action }) {
+            if (n.isVisibleToUser && n.isScrollable) {
                 val r = Rect()
                 n.getBoundsInScreen(r)
                 if (r.contains(cur.centerX(), cur.centerY())) {
-                    val area = r.width().toLong() * r.height()
-                    if (area < bestArea) {
-                        bestArea = area
-                        best = n
+                    val hasPrimary = n.actionList.any { it.id == primaryAction }
+                    val orientationMatch = if (dir < 2) r.height() >= r.width() else r.width() > r.height()
+                    val hasGeneric = orientationMatch && n.actionList.any { it.id == genericAction }
+                    if (hasPrimary || hasGeneric) {
+                        val area = r.width().toLong() * r.height()
+                        if (area < bestArea) {
+                            bestArea = area
+                            best = n
+                            bestAction = if (hasPrimary) primaryAction else genericAction
+                        }
                     }
                 }
             }
             for (i in 0 until n.childCount) walk(n.getChild(i), depth + 1)
         }
         walk(root, 0)
-        return best?.performAction(action) ?: false
+        return best?.performAction(bestAction) ?: false
     }
 
     /** OK: pulsa el elemento con foco; si no, hace clic donde está el puntero si sigue activo. */
@@ -876,21 +885,46 @@ class RemoteAccessibilityService : AccessibilityService() {
         }
     }
 
+    private fun findEditableNode(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        fun canSetText(n: AccessibilityNodeInfo): Boolean =
+            n.isEditable || n.actionList.any { it.id == AccessibilityNodeInfo.AccessibilityAction.ACTION_SET_TEXT.id }
+
+        val inputFocused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        if (inputFocused != null && canSetText(inputFocused)) return inputFocused
+        val a11yFocused = root.findFocus(AccessibilityNodeInfo.FOCUS_ACCESSIBILITY)
+        if (a11yFocused != null && canSetText(a11yFocused)) return a11yFocused
+
+        var firstEditable: AccessibilityNodeInfo? = null
+        fun walk(n: AccessibilityNodeInfo?, depth: Int): AccessibilityNodeInfo? {
+            if (n == null || depth > 40) return null
+            if (n.isVisibleToUser && n.isEnabled && canSetText(n)) {
+                if (n.isFocused) return n
+                if (firstEditable == null) firstEditable = n
+            }
+            for (i in 0 until n.childCount) {
+                walk(n.getChild(i), depth + 1)?.let { return it }
+            }
+            return null
+        }
+        return walk(root, 0) ?: firstEditable
+    }
+
     private fun backspace() {
         val targetId = activeDisplayId
-        val canUseIme = targetId == Display.DEFAULT_DISPLAY || focusedDisplayId() == targetId
-        if (canUseIme && RemoteKeyboardService.isSelected(this)) {
-            if (RemoteKeyboardService.instance?.backspace() == true) return
-        }
-        if (ShizukuBridge.sendKey(KeyEvent.KEYCODE_DEL, targetId) { tryAccessibilityBackspace() }) return
+        if (ShizukuBridge.sendKey(KeyEvent.KEYCODE_DEL, targetId) {
+                if (activeDisplayId == targetId) {
+                    if (!canUseImeOnDisplay(targetId) || RemoteKeyboardService.instance?.backspace() != true) {
+                        tryAccessibilityBackspace()
+                    }
+                }
+            }) return
+        if (canUseImeOnDisplay(targetId) && RemoteKeyboardService.instance?.backspace() == true) return
         tryAccessibilityBackspace()
     }
 
     private fun tryAccessibilityBackspace() {
         val root = activeDisplayRoot() ?: return
-        val node = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-            ?: root.findFocus(AccessibilityNodeInfo.FOCUS_ACCESSIBILITY)
-            ?: return
+        val node = findEditableNode(root) ?: return
         val current = if (node.isShowingHintText) "" else (node.text?.toString() ?: "")
         if (current.isEmpty()) return
         val args = Bundle()
@@ -904,22 +938,35 @@ class RemoteAccessibilityService : AccessibilityService() {
         if (!ok) dpad(4)
     }
 
+    private fun tryImeOrAccessibilityText(text: String, targetId: Int) {
+        if (canUseImeOnDisplay(targetId) && RemoteKeyboardService.instance?.commitText(text) == true) return
+        tryAccessibilitySetText(text)
+    }
+
     private fun typeText(text: String) {
         if (text.isEmpty()) return
         val targetId = activeDisplayId
-        val canUseIme = targetId == Display.DEFAULT_DISPLAY || focusedDisplayId() == targetId
-        if (canUseIme && RemoteKeyboardService.isSelected(this)) {
-            if (RemoteKeyboardService.instance?.commitText(text) == true) return
+        val asciiOnly = text.all { it.code in 0x20..0x7E }
+        if (targetId != Display.DEFAULT_DISPLAY || (ShizukuBridge.isReady() && asciiOnly)) {
+            if (ShizukuBridge.sendText(text, targetId) {
+                    if (activeDisplayId == targetId) tryImeOrAccessibilityText(text, targetId)
+                }) return
+            tryImeOrAccessibilityText(text, targetId)
+            return
         }
-        if (ShizukuBridge.sendText(text, targetId) { tryAccessibilitySetText(text) }) return
+        if (canUseImeOnDisplay(targetId) && RemoteKeyboardService.instance?.commitText(text) == true) return
+        if (ShizukuBridge.sendText(text, targetId) {
+                if (activeDisplayId == targetId) tryAccessibilitySetText(text)
+            }) return
         tryAccessibilitySetText(text)
     }
 
     private fun tryAccessibilitySetText(text: String) {
         val root = activeDisplayRoot() ?: return
-        val node = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-            ?: root.findFocus(AccessibilityNodeInfo.FOCUS_ACCESSIBILITY)
-            ?: return
+        val node = findEditableNode(root) ?: return
+        if (!node.isFocused) {
+            node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+        }
         val current = if (node.isShowingHintText) "" else (node.text?.toString() ?: "")
         val args = Bundle()
         args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, current + text)

@@ -7,20 +7,25 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.provider.Settings
+import android.text.InputType
 import android.view.InputDevice
 import android.view.KeyCharacterMap
 import android.view.KeyEvent
 import android.view.View
+import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
 
 /**
  * Teclado remoto invisible (IME): envía teclas reales de teclado de PC
- * (Up, Down, Left, Right y Enter) sin mostrar un teclado en pantalla.
+ * (Up, Down, Left, Right, Enter y texto) sin mostrar un teclado en pantalla.
  */
 class RemoteKeyboardService : InputMethodService() {
 
     private val main = Handler(Looper.getMainLooper())
     private var pendingUp: Runnable? = null
+    private val virtualKcm: KeyCharacterMap by lazy {
+        KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD)
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -46,6 +51,12 @@ class RemoteKeyboardService : InputMethodService() {
     override fun onShowInputRequested(flags: Int, configChange: Boolean): Boolean = false
 
     override fun onCreateInputView(): View = View(this).apply { visibility = View.GONE }
+
+    fun currentDisplayId(): Int? = try {
+        window?.window?.decorView?.display?.displayId
+    } catch (_: Throwable) {
+        null
+    }
 
     fun sendPcKey(keyCode: Int): Boolean {
         val ic = currentInputConnection ?: return false
@@ -90,11 +101,45 @@ class RemoteKeyboardService : InputMethodService() {
         return true
     }
 
+    private fun sendTextAsKeys(ic: InputConnection, text: String, allowCommitFallback: Boolean): Boolean {
+        var sentAny = false
+        for (ch in text) {
+            var events = virtualKcm.getEvents(charArrayOf(ch))
+            if (events == null) {
+                if (allowCommitFallback) {
+                    if (ic.commitText(ch.toString(), 1)) sentAny = true
+                    continue
+                }
+                val normalized = java.text.Normalizer.normalize(ch.toString(), java.text.Normalizer.Form.NFD)
+                    .replace(Regex("\\p{InCombiningDiacriticalMarks}+"), "")
+                if (normalized.isNotEmpty()) {
+                    events = virtualKcm.getEvents(normalized.toCharArray())
+                }
+            }
+            if (events != null) {
+                for (ev in events) {
+                    if (ic.sendKeyEvent(ev)) sentAny = true
+                }
+            }
+        }
+        return sentAny
+    }
+
     fun commitText(text: String): Boolean {
         val ic = currentInputConnection ?: return false
         pendingUp?.let {
             main.removeCallbacks(it)
             it.run()
+        }
+        val ei = currentInputEditorInfo
+        val inputType = ei?.inputType ?: InputType.TYPE_NULL
+        val hasRealInput = ei != null && (inputType and InputType.TYPE_MASK_CLASS) != InputType.TYPE_NULL
+        val variation = inputType and InputType.TYPE_MASK_VARIATION
+        val isWebInput = variation == InputType.TYPE_TEXT_VARIATION_WEB_EDIT_TEXT ||
+            variation == InputType.TYPE_TEXT_VARIATION_WEB_EMAIL_ADDRESS ||
+            variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD
+        if (!hasRealInput || isWebInput) {
+            return sendTextAsKeys(ic, text, allowCommitFallback = hasRealInput)
         }
         return ic.commitText(text, 1)
     }

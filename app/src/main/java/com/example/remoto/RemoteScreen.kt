@@ -295,10 +295,10 @@ private fun ArrowBtn(modifier: Modifier, size: Dp, icon: ImageVector, onClick: (
                     interaction.tryEmit(press)
                     currentOnClick()
                     val job = scope.launch {
-                        delay(250L)
+                        delay(480L)
                         while (true) {
                             currentOnClick()
-                            delay(65L)
+                            delay(95L)
                         }
                     }
                     val up = waitForUpOrCancellation()

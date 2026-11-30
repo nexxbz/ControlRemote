@@ -183,7 +183,7 @@ object ShizukuBridge {
         val a = args ?: Shizuku.UserServiceArgs(ComponentName(ctx, ShizukuInputService::class.java))
             .daemon(false)
             .processNameSuffix("shizuku_input")
-            .version(9)
+            .version(10)
             .debuggable(BuildConfig.DEBUG)
             .also { args = it }
         try {

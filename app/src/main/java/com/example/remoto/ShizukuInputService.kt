@@ -567,25 +567,32 @@ class ShizukuInputService : IShizukuInput.Stub() {
     override fun sendKey(keyCode: Int): Boolean = sendKeyOnDisplay(keyCode, Display.DEFAULT_DISPLAY)
 
     override fun sendKeyOnDisplay(keyCode: Int, displayId: Int): Boolean {
-        val now = SystemClock.uptimeMillis()
+        val t1 = SystemClock.uptimeMillis()
         val down = KeyEvent(
-            now, now, KeyEvent.ACTION_DOWN, keyCode, 0, 0,
-            KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD
-        )
-        val up = KeyEvent(
-            now, now + 20, KeyEvent.ACTION_UP, keyCode, 0, 0,
+            t1, t1, KeyEvent.ACTION_DOWN, keyCode, 0, 0,
             KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD
         )
         if (displayId != Display.DEFAULT_DISPLAY && displayId >= 0) {
             try {
                 setDisplayIdMethod?.invoke(down, displayId)
-                setDisplayIdMethod?.invoke(up, displayId)
             } catch (_: Throwable) {
             }
         }
         val ok1 = injectEvent(down)
+        SystemClock.sleep(12)
+        val t2 = SystemClock.uptimeMillis()
+        val up = KeyEvent(
+            t1, t2, KeyEvent.ACTION_UP, keyCode, 0, 0,
+            KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD
+        )
+        if (displayId != Display.DEFAULT_DISPLAY && displayId >= 0) {
+            try {
+                setDisplayIdMethod?.invoke(up, displayId)
+            } catch (_: Throwable) {
+            }
+        }
         val ok2 = injectEvent(up)
-        return ok1 && ok2
+        return ok1 || ok2
     }
 
     private val virtualKcm: KeyCharacterMap by lazy {
@@ -594,24 +601,23 @@ class ShizukuInputService : IShizukuInput.Stub() {
 
     override fun sendTextOnDisplay(text: String, displayId: Int): Boolean {
         if (text.isEmpty()) return true
-        var events = virtualKcm.getEvents(text.toCharArray())
-        if (events == null) {
-            val normalized = java.text.Normalizer.normalize(text, java.text.Normalizer.Form.NFD)
-                .replace(Regex("\\p{InCombiningDiacriticalMarks}+"), "")
-            events = virtualKcm.getEvents(normalized.toCharArray())
-        }
-        if (events == null || events.isEmpty()) return false
-        var ok = true
-        for (ev in events) {
-            if (displayId != Display.DEFAULT_DISPLAY && displayId >= 0) {
-                try {
-                    setDisplayIdMethod?.invoke(ev, displayId)
-                } catch (_: Throwable) {
+        val normalized = java.text.Normalizer.normalize(text, java.text.Normalizer.Form.NFD)
+            .replace(Regex("\\p{InCombiningDiacriticalMarks}+"), "")
+        var injectedAny = false
+        for ((idx, ch) in normalized.withIndex()) {
+            val events = virtualKcm.getEvents(charArrayOf(ch)) ?: continue
+            if (idx > 0) SystemClock.sleep(8)
+            for (ev in events) {
+                if (displayId != Display.DEFAULT_DISPLAY && displayId >= 0) {
+                    try {
+                        setDisplayIdMethod?.invoke(ev, displayId)
+                    } catch (_: Throwable) {
+                    }
                 }
+                if (injectEvent(ev)) injectedAny = true
             }
-            if (!injectEvent(ev)) ok = false
         }
-        return ok
+        return injectedAny
     }
 
     override fun destroy() {
