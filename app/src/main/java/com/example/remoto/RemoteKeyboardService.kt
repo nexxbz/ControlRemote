@@ -58,13 +58,19 @@ class RemoteKeyboardService : InputMethodService() {
         null
     }
 
+    fun hasInputConnection(): Boolean = currentInputConnection != null
+
     fun sendPcKey(keyCode: Int): Boolean {
         val ic = currentInputConnection ?: return false
         pendingUp?.let {
             main.removeCallbacks(it)
             it.run()
         }
-        val source = InputDevice.SOURCE_KEYBOARD
+        val source = if (keyCode in KeyEvent.KEYCODE_DPAD_UP..KeyEvent.KEYCODE_DPAD_CENTER) {
+            InputDevice.SOURCE_KEYBOARD or InputDevice.SOURCE_DPAD
+        } else {
+            InputDevice.SOURCE_KEYBOARD
+        }
         val downTime = SystemClock.uptimeMillis()
         val down = KeyEvent(
             downTime,

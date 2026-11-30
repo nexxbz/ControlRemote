@@ -17,6 +17,7 @@ class HybridController(private val wifi: WifiController, private val bt: BtHidCo
     val activeDisplayIndex: Int get() = wifi.activeDisplayIndex
     val secondaryOverlayBlocked: Boolean get() = wifi.secondaryOverlayBlocked
     val displayNote: String get() = wifi.displayNote
+    val inputWarning: String get() = if (bt.isConnected) "" else wifi.inputWarning
 
     fun selectDisplay(index: Int, showCursor: Boolean = true) = wifi.selectDisplay(index, showCursor)
     fun hideMouse() = wifi.hideMouse()

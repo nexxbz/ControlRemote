@@ -61,6 +61,8 @@ class WifiController : RemoteController {
         private set
     var displayNote by mutableStateOf("")
         private set
+    var inputWarning by mutableStateOf("")
+        private set
 
     private val io = Executors.newSingleThreadExecutor()
     private val main = Handler(Looper.getMainLooper())
@@ -121,12 +123,14 @@ class WifiController : RemoteController {
                         val activeIdx = (parts.getOrNull(1)?.toIntOrNull() ?: 0).coerceIn(0, count - 1)
                         val blocked = parts.getOrNull(2) == "1"
                         val note = parts.getOrNull(3) ?: ""
+                        val warn = parts.getOrNull(4) ?: ""
                         main.post {
                             if (socket === s) {
                                 displayCount = count
                                 activeDisplayIndex = activeIdx
                                 secondaryOverlayBlocked = blocked
                                 displayNote = note
+                                inputWarning = warn
                             }
                         }
                     }
@@ -255,6 +259,7 @@ class WifiController : RemoteController {
             activeDisplayIndex = 0
             secondaryOverlayBlocked = false
             displayNote = ""
+            inputWarning = ""
         }
     }
 

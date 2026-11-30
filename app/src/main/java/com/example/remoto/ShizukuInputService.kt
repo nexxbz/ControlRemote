@@ -76,8 +76,30 @@ class ShizukuInputService : IShizukuInput.Stub() {
     }
 
     init {
+        unlockHiddenApis()
         initInputManager()
         initUhid()
+    }
+
+    private fun unlockHiddenApis() {
+        try {
+            val forName = Class::class.java.getDeclaredMethod("forName", String::class.java)
+            val getDeclaredMethod = Class::class.java.getDeclaredMethod(
+                "getDeclaredMethod",
+                String::class.java,
+                emptyArray<Class<*>>().javaClass
+            )
+            val vmRuntimeClass = forName.invoke(null, "dalvik.system.VMRuntime") as Class<*>
+            val getRuntime = getDeclaredMethod.invoke(vmRuntimeClass, "getRuntime", emptyArray<Class<*>>()) as Method
+            val setExemptions = getDeclaredMethod.invoke(
+                vmRuntimeClass,
+                "setHiddenApiExemptions",
+                arrayOf(Array<String>::class.java)
+            ) as Method
+            val runtime = getRuntime.invoke(null)
+            setExemptions.invoke(runtime, arrayOf(arrayOf("L")))
+        } catch (_: Throwable) {
+        }
     }
 
     private fun initInputManager() {
@@ -172,11 +194,56 @@ class ShizukuInputService : IShizukuInput.Stub() {
         }
     }
 
-    private fun injectEvent(event: InputEvent): Boolean {
+    private fun injectEvent(event: InputEvent, mode: Int = 0): Boolean {
         val im = inputManager ?: return false
         val method = injectMethod ?: return false
         return try {
-            method.invoke(im, event, 0) as? Boolean ?: false
+            method.invoke(im, event, mode) as? Boolean ?: false
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun focusDisplayTask(displayId: Int): Boolean {
+        if (displayId <= 0) return false
+        return try {
+            val sm = Class.forName("android.os.ServiceManager")
+            val getService = sm.getMethod("getService", String::class.java)
+            val binder = getService.invoke(null, "activity_task") as? IBinder ?: return false
+            val stub = Class.forName("android.app.IActivityTaskManager\$Stub")
+            val atm = stub.getMethod("asInterface", IBinder::class.java).invoke(null, binder) ?: return false
+            val getTasks = atm.javaClass.methods.firstOrNull { it.name == "getTasks" } ?: return false
+            val args = getTasks.parameterTypes.mapIndexed { idx, cls ->
+                when {
+                    idx == 0 && (cls == Int::class.javaPrimitiveType || cls == Int::class.java) -> 20
+                    cls == Boolean::class.javaPrimitiveType || cls == Boolean::class.java -> false
+                    cls == Int::class.javaPrimitiveType || cls == Int::class.java -> displayId
+                    else -> null
+                }
+            }.toTypedArray()
+            val tasks = getTasks.invoke(atm, *args) as? List<*> ?: return false
+            for (t in tasks) {
+                if (t == null) continue
+                val tDisp = try {
+                    t.javaClass.getField("displayId").getInt(t)
+                } catch (_: Throwable) {
+                    try {
+                        t.javaClass.getMethod("getDisplayId").invoke(t) as? Int ?: -1
+                    } catch (_: Throwable) {
+                        -1
+                    }
+                }
+                if (tDisp == displayId) {
+                    val taskId = try {
+                        t.javaClass.getField("taskId").getInt(t)
+                    } catch (_: Throwable) {
+                        t.javaClass.getField("id").getInt(t)
+                    }
+                    atm.javaClass.getMethod("setFocusedTask", Int::class.javaPrimitiveType).invoke(atm, taskId)
+                    return true
+                }
+            }
+            false
         } catch (_: Throwable) {
             false
         }
@@ -184,10 +251,13 @@ class ShizukuInputService : IShizukuInput.Stub() {
 
     override fun isUhidActive(): Boolean = uhidActive
 
-    override fun getStatusDetail(): String = when {
-        uhidActive -> "UHID_OK"
-        inputManager != null -> "KEYS_OK:${uhidError ?: ""}"
-        else -> "ERR:${uhidError ?: "sin acceso"}"
+    override fun getStatusDetail(): String {
+        val dispTag = if (setDisplayIdMethod != null) "" else ":NO_DISP"
+        return when {
+            uhidActive -> "UHID_OK$dispTag"
+            inputManager != null -> "KEYS_OK$dispTag:${uhidError ?: ""}"
+            else -> "ERR:${uhidError ?: "sin acceso"}"
+        }
     }
 
     override fun grantOverlayPermission(packageName: String): Boolean {
@@ -567,31 +637,40 @@ class ShizukuInputService : IShizukuInput.Stub() {
     override fun sendKey(keyCode: Int): Boolean = sendKeyOnDisplay(keyCode, Display.DEFAULT_DISPLAY)
 
     override fun sendKeyOnDisplay(keyCode: Int, displayId: Int): Boolean {
+        val source = if (keyCode in KeyEvent.KEYCODE_DPAD_UP..KeyEvent.KEYCODE_DPAD_CENTER) {
+            InputDevice.SOURCE_KEYBOARD or InputDevice.SOURCE_DPAD
+        } else {
+            InputDevice.SOURCE_KEYBOARD
+        }
         val t1 = SystemClock.uptimeMillis()
         val down = KeyEvent(
             t1, t1, KeyEvent.ACTION_DOWN, keyCode, 0, 0,
-            KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD
+            KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, source
         )
-        if (displayId != Display.DEFAULT_DISPLAY && displayId >= 0) {
+        if (displayId >= 0) {
             try {
                 setDisplayIdMethod?.invoke(down, displayId)
             } catch (_: Throwable) {
             }
         }
-        val ok1 = injectEvent(down)
+        var ok1 = injectEvent(down, 1)
+        if (!ok1 && displayId > 0 && focusDisplayTask(displayId)) {
+            SystemClock.sleep(15)
+            ok1 = injectEvent(down, 1)
+        }
         SystemClock.sleep(12)
         val t2 = SystemClock.uptimeMillis()
         val up = KeyEvent(
             t1, t2, KeyEvent.ACTION_UP, keyCode, 0, 0,
-            KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD
+            KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, source
         )
-        if (displayId != Display.DEFAULT_DISPLAY && displayId >= 0) {
+        if (displayId >= 0) {
             try {
                 setDisplayIdMethod?.invoke(up, displayId)
             } catch (_: Throwable) {
             }
         }
-        val ok2 = injectEvent(up)
+        val ok2 = injectEvent(up, 0)
         return ok1 || ok2
     }
 
@@ -604,17 +683,28 @@ class ShizukuInputService : IShizukuInput.Stub() {
         val normalized = java.text.Normalizer.normalize(text, java.text.Normalizer.Form.NFD)
             .replace(Regex("\\p{InCombiningDiacriticalMarks}+"), "")
         var injectedAny = false
+        var checkedFirst = false
         for ((idx, ch) in normalized.withIndex()) {
             val events = virtualKcm.getEvents(charArrayOf(ch)) ?: continue
             if (idx > 0) SystemClock.sleep(8)
             for (ev in events) {
-                if (displayId != Display.DEFAULT_DISPLAY && displayId >= 0) {
+                if (displayId >= 0) {
                     try {
                         setDisplayIdMethod?.invoke(ev, displayId)
                     } catch (_: Throwable) {
                     }
                 }
-                if (injectEvent(ev)) injectedAny = true
+                if (!checkedFirst) {
+                    checkedFirst = true
+                    var ok = injectEvent(ev, 1)
+                    if (!ok && displayId > 0 && focusDisplayTask(displayId)) {
+                        SystemClock.sleep(15)
+                        ok = injectEvent(ev, 1)
+                    }
+                    if (ok) injectedAny = true
+                } else if (injectEvent(ev, 0)) {
+                    injectedAny = true
+                }
             }
         }
         return injectedAny

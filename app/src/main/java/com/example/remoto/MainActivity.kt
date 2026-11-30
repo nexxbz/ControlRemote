@@ -236,6 +236,7 @@ fun App(
                 activeDisplayIndex = hybrid.activeDisplayIndex,
                 secondaryOverlayBlocked = hybrid.secondaryOverlayBlocked,
                 displayNote = hybrid.displayNote,
+                inputWarning = hybrid.inputWarning,
                 onSelectDisplay = { idx, showCursor -> hybrid.selectDisplay(idx, showCursor) },
                 onHideMouse = { hybrid.hideMouse() },
                 onKeyboard = { showKeyboard = true },

@@ -199,6 +199,25 @@ class RemoteAccessibilityService : AccessibilityService() {
         }
     }
 
+    private fun buildInputWarning(idx: Int): String {
+        if (ShizukuBridge.isReady()) return ""
+        if (activeDisplayId != Display.DEFAULT_DISPLAY) {
+            return if (canUseImeOnDisplay(activeDisplayId) && RemoteKeyboardService.instance?.hasInputConnection() == true) {
+                ""
+            } else {
+                "En Pantalla ${idx + 1} sin Shizuku, flechas y teclado usan respaldo limitado."
+            }
+        }
+        if (Build.VERSION.SDK_INT >= 33 && RemoteKeyboardService.isSelected(this)) return ""
+        return when {
+            !RemoteKeyboardService.isSelected(this) ->
+                "Sin Shizuku ni Teclado Remoto activo en el receptor (modo limitado para Xuper TV y TizenTube)."
+            RemoteKeyboardService.instance?.hasInputConnection() != true ->
+                "Teclado Remoto sin foco aquí; conecta Shizuku en el receptor para control real en Xuper TV."
+            else -> ""
+        }
+    }
+
     private fun buildDisplayStateLine(): String {
         val displays = allDisplays()
         val count = displays.size.coerceAtLeast(1)
@@ -230,7 +249,8 @@ class RemoteAccessibilityService : AccessibilityService() {
             count > 1 -> "En Tel · Toca Pantalla 2 para ver ratón en scrcpy"
             else -> ""
         }
-        return "DISPLAYS:$count|$idx|$blocked|$note\n"
+        val inputWarn = buildInputWarning(idx).replace("|", " ").replace("\n", " ").take(140)
+        return "DISPLAYS:$count|$idx|$blocked|$note|$inputWarn\n"
     }
 
     private fun notifyDisplayState() {
@@ -490,7 +510,7 @@ class RemoteAccessibilityService : AccessibilityService() {
         return if (targetId == Display.DEFAULT_DISPLAY) {
             imeDisplay == null || imeDisplay == Display.DEFAULT_DISPLAY
         } else {
-            imeDisplay == targetId || (!ShizukuBridge.isReady() && focusedDisplayId() == targetId)
+            imeDisplay == targetId || (!ShizukuBridge.isReady() && imeDisplay == null && focusedDisplayId() == targetId)
         }
     }
 
@@ -672,10 +692,33 @@ class RemoteAccessibilityService : AccessibilityService() {
      * el foco se mueve con el mismo buscador de foco que usan las flechas de un teclado y la app dibuja su
      * propio resaltado. Devuelve false si no hay foco y entonces se usa el recuadro.
      */
+    private fun hasVideoSurfaceDescendant(node: AccessibilityNodeInfo?, depth: Int): Boolean {
+        if (node == null || depth > 3) return false
+        val cls = node.className?.toString().orEmpty()
+        if (cls.contains("SurfaceView") || cls.contains("TextureView") ||
+            cls.contains("PlayerView") || cls.contains("VideoView")
+        ) {
+            return true
+        }
+        for (i in 0 until node.childCount) {
+            if (hasVideoSurfaceDescendant(node.getChild(i), depth + 1)) return true
+        }
+        return false
+    }
+
+    private fun isVideoPlayerNode(node: AccessibilityNodeInfo, r: Rect, screenArea: Float): Boolean {
+        val area = r.width().toFloat() * r.height()
+        if (area < screenArea * 0.20f) return false
+        if (node.isEditable) return false
+        return node.childCount == 0 || hasVideoSurfaceDescendant(node, 0)
+    }
+
     private fun moveNative(dir: Int): Boolean {
         val root = activeDisplayRoot() ?: return false
         val current = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return false
         val curRect = Rect().apply { current.getBoundsInScreen(this) }
+        val sz = activeDisplaySize()
+        val screenArea = sz.x.toFloat() * sz.y
         val direction = when (dir) {
             0 -> View.FOCUS_UP
             1 -> View.FOCUS_DOWN
@@ -685,7 +728,10 @@ class RemoteAccessibilityService : AccessibilityService() {
         val next = current.focusSearch(direction)
         if (next != null && next != current) {
             val nextRect = Rect().apply { next.getBoundsInScreen(this) }
-            if (isStrictDirection(curRect, nextRect, dir) && next.performAction(AccessibilityNodeInfo.ACTION_FOCUS)) {
+            if (!isVideoPlayerNode(next, nextRect, screenArea) &&
+                isStrictDirection(curRect, nextRect, dir) &&
+                next.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+            ) {
                 return true
             }
         }
@@ -699,7 +745,9 @@ class RemoteAccessibilityService : AccessibilityService() {
         val sz = activeDisplaySize()
         val screenArea = sz.x.toFloat() * sz.y
         val focusables = all.filter {
-            it.node.isFocusable && it.rect.width().toFloat() * it.rect.height() < screenArea * 0.7f
+            it.node.isFocusable &&
+                it.rect.width().toFloat() * it.rect.height() < screenArea * 0.7f &&
+                !isVideoPlayerNode(it.node, it.rect, screenArea)
         }
         if (focusables.isEmpty()) {
             if (retry) {

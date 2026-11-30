@@ -83,6 +83,7 @@ fun RemoteScreen(
     activeDisplayIndex: Int = 0,
     secondaryOverlayBlocked: Boolean = false,
     displayNote: String = "",
+    inputWarning: String = "",
     onSelectDisplay: (Int, Boolean) -> Unit = { _, _ -> },
     onHideMouse: () -> Unit = {},
     onKeyboard: () -> Unit,
@@ -237,7 +238,9 @@ fun RemoteScreen(
                     }
                     TouchpadArea(controller, settings, Modifier.weight(1f).fillMaxWidth())
                 } else {
-                    if (displayCount > 1) {
+                    if (inputWarning.isNotEmpty()) {
+                        Text(inputWarning, color = Color(0xFFF5C451), fontSize = 11.sp, maxLines = 2)
+                    } else if (displayCount > 1) {
                         val dpadNote = if (activeDisplayIndex > 0) {
                             "Flechas y botones en Pantalla ${activeDisplayIndex + 1}"
                         } else {

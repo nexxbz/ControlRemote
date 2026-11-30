@@ -198,16 +198,16 @@ fun ReceiverScreen(
             }
         }
 
-        // 4. Mouse real por Wi-Fi con Shizuku
+        // 4. Control real por Wi-Fi con Shizuku
         StatusCard(
             icon = Icons.Filled.Mouse,
-            title = "Mouse real con Shizuku (Wi-Fi)",
+            title = "Control y mouse real con Shizuku (Wi-Fi)",
             active = shizukuConnected,
             description = when {
-                shizukuUhid -> "Activo: mouse HID real del sistema (/dev/uhid). Funciona en todas las pantallas incluida scrcpy --new-display sin Bluetooth."
-                shizukuConnected -> "Conectado (${shizukuDetail.ifBlank { "inyección directa" }}): mouse y teclas reales por Shizuku."
-                shizukuAvailable -> "Shizuku detectado. Toca para conceder permiso y activar el mouse real por Wi-Fi."
-                else -> "Opcional: si usas Shizuku iniciado por ADB/PC, activa el mouse físico real del sistema sin usar Bluetooth."
+                shizukuUhid -> "Activo: mouse HID real (/dev/uhid), flechas reales (Xuper TV), teclado real (TizenTube) y Pantalla 2 en scrcpy sin Bluetooth."
+                shizukuConnected -> "Conectado (${shizukuDetail.ifBlank { "inyección directa" }}): flechas, teclado y mouse reales por Shizuku."
+                shizukuAvailable -> "Shizuku detectado. Toca para conceder permiso y activar flechas reales (Xuper TV), teclado (TizenTube) y mouse por Wi-Fi."
+                else -> "Recomendado si usas scrcpy/ADB: activa flechas reales en Xuper TV, teclado en TizenTube, Pantalla 2 y mouse físico sin Bluetooth."
             }
         ) {
             if (!shizukuConnected) {
