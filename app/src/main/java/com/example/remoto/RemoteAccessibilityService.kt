@@ -430,52 +430,24 @@ class RemoteAccessibilityService : AccessibilityService() {
 
     private fun recoverFocusIfStuck(dir: Int, beforeNode: AccessibilityNodeInfo?, beforeRect: Rect?) {
         val root = activeDisplayRoot() ?: return
-        val afterNode = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-        val direction = when (dir) {
-            0 -> View.FOCUS_UP
-            1 -> View.FOCUS_DOWN
-            2 -> View.FOCUS_LEFT
-            else -> View.FOCUS_RIGHT
-        }
-
-        if (afterNode == null) {
-            val all = ArrayList<Cand>()
-            collect(root, all, 0)
-            val focusables = all.filter { it.node.isFocusable && it.node.isVisibleToUser }
-            if (focusables.isEmpty()) return
-            val selected = focusables.firstOrNull { it.node.isSelected }
-            if (selected != null) {
-                val next = selected.node.focusSearch(direction)
-                if (next != null && next.performAction(AccessibilityNodeInfo.ACTION_FOCUS)) return
-                val geom = nearestInDirection(focusables, selected.rect, dir)
-                if (geom != null && geom.node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)) return
-                if (selected.node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)) return
-            }
-            val fallback = focusables.minWithOrNull(compareBy<Cand>({ it.rect.top / 40 }, { it.rect.left }))?.node
-            fallback?.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
-            return
-        }
-
+        val afterNode = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return
         if (beforeNode == null || beforeRect == null || afterNode.isEditable || afterNode.isScrollable || afterNode.rangeInfo != null) return
         if (afterNode != beforeNode) return
         val afterRect = Rect()
         afterNode.getBoundsInScreen(afterRect)
         if (afterRect != beforeRect) return
 
-        // El evento de teclado no movió el foco desde afterNode: intentamos moverlo al elemento vecino en dir
-        val next = afterNode.focusSearch(direction)
-        if (next != null && next != afterNode && next.performAction(AccessibilityNodeInfo.ACTION_FOCUS)) {
-            return
+        // El evento de teclado no movió el foco desde afterNode: intentamos moverlo al vecino nativo en dir
+        val direction = when (dir) {
+            0 -> View.FOCUS_UP
+            1 -> View.FOCUS_DOWN
+            2 -> View.FOCUS_LEFT
+            else -> View.FOCUS_RIGHT
         }
-
-        val all = ArrayList<Cand>()
-        collect(root, all, 0)
-        val sz = activeDisplaySize()
-        val screenArea = sz.x.toFloat() * sz.y
-        val small = all.filter { it.rect.width().toFloat() * it.rect.height() < screenArea * 0.7f }
-        val focusables = small.filter { it.node.isFocusable && it.node.isVisibleToUser }
-        val geom = nearestInDirection(focusables, afterRect, dir)
-        geom?.node?.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+        val next = afterNode.focusSearch(direction)
+        if (next != null && next != afterNode) {
+            next.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+        }
     }
 
     private fun nearestInDirection(list: List<Cand>, from: Rect, dir: Int): Cand? {
@@ -492,11 +464,17 @@ class RemoteAccessibilityService : AccessibilityService() {
                     2 -> -dx
                     else -> dx
                 }
-                if (primary <= 4f) null
-                else {
-                    val perp = if (dir < 2) abs(dx) else abs(dy)
-                    c to (primary + 2f * perp)
+                if (primary <= 4f) return@mapNotNull null
+                val perp = if (dir < 2) abs(dx) else abs(dy)
+                val overlaps = if (dir < 2) {
+                    c.rect.right > from.left && c.rect.left < from.right
+                } else {
+                    c.rect.bottom > from.top && c.rect.top < from.bottom
                 }
+                // Evita que arriba/abajo salten a un botón lateral en la misma fila (y viceversa)
+                if (!overlaps && primary < perp * 0.8f) return@mapNotNull null
+                val weight = if (overlaps) 0.5f else 3f
+                c to (primary + weight * perp)
             }
             .minByOrNull { it.second }
             ?.first
@@ -750,7 +728,7 @@ class RemoteAccessibilityService : AccessibilityService() {
         var bestArea = Long.MAX_VALUE
         fun walk(n: AccessibilityNodeInfo?, depth: Int) {
             if (n == null || depth > 40) return
-            if (n.isVisibleToUser && n.isScrollable) {
+            if (n.isVisibleToUser && n.isScrollable && n.actionList.any { it.id == action }) {
                 val r = Rect()
                 n.getBoundsInScreen(r)
                 if (r.contains(cur.centerX(), cur.centerY())) {
