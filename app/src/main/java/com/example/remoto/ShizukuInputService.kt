@@ -194,56 +194,11 @@ class ShizukuInputService : IShizukuInput.Stub() {
         }
     }
 
-    private fun injectEvent(event: InputEvent, mode: Int = 0): Boolean {
+    private fun injectEvent(event: InputEvent): Boolean {
         val im = inputManager ?: return false
         val method = injectMethod ?: return false
         return try {
-            method.invoke(im, event, mode) as? Boolean ?: false
-        } catch (_: Throwable) {
-            false
-        }
-    }
-
-    private fun focusDisplayTask(displayId: Int): Boolean {
-        if (displayId <= 0) return false
-        return try {
-            val sm = Class.forName("android.os.ServiceManager")
-            val getService = sm.getMethod("getService", String::class.java)
-            val binder = getService.invoke(null, "activity_task") as? IBinder ?: return false
-            val stub = Class.forName("android.app.IActivityTaskManager\$Stub")
-            val atm = stub.getMethod("asInterface", IBinder::class.java).invoke(null, binder) ?: return false
-            val getTasks = atm.javaClass.methods.firstOrNull { it.name == "getTasks" } ?: return false
-            val args = getTasks.parameterTypes.mapIndexed { idx, cls ->
-                when {
-                    idx == 0 && (cls == Int::class.javaPrimitiveType || cls == Int::class.java) -> 20
-                    cls == Boolean::class.javaPrimitiveType || cls == Boolean::class.java -> false
-                    cls == Int::class.javaPrimitiveType || cls == Int::class.java -> displayId
-                    else -> null
-                }
-            }.toTypedArray()
-            val tasks = getTasks.invoke(atm, *args) as? List<*> ?: return false
-            for (t in tasks) {
-                if (t == null) continue
-                val tDisp = try {
-                    t.javaClass.getField("displayId").getInt(t)
-                } catch (_: Throwable) {
-                    try {
-                        t.javaClass.getMethod("getDisplayId").invoke(t) as? Int ?: -1
-                    } catch (_: Throwable) {
-                        -1
-                    }
-                }
-                if (tDisp == displayId) {
-                    val taskId = try {
-                        t.javaClass.getField("taskId").getInt(t)
-                    } catch (_: Throwable) {
-                        t.javaClass.getField("id").getInt(t)
-                    }
-                    atm.javaClass.getMethod("setFocusedTask", Int::class.javaPrimitiveType).invoke(atm, taskId)
-                    return true
-                }
-            }
-            false
+            method.invoke(im, event, 0) as? Boolean ?: false
         } catch (_: Throwable) {
             false
         }
@@ -653,12 +608,8 @@ class ShizukuInputService : IShizukuInput.Stub() {
             } catch (_: Throwable) {
             }
         }
-        var ok1 = injectEvent(down, 1)
-        if (!ok1 && displayId > 0 && focusDisplayTask(displayId)) {
-            SystemClock.sleep(15)
-            ok1 = injectEvent(down, 1)
-        }
-        SystemClock.sleep(12)
+        val ok1 = injectEvent(down)
+        SystemClock.sleep(10)
         val t2 = SystemClock.uptimeMillis()
         val up = KeyEvent(
             t1, t2, KeyEvent.ACTION_UP, keyCode, 0, 0,
@@ -670,7 +621,7 @@ class ShizukuInputService : IShizukuInput.Stub() {
             } catch (_: Throwable) {
             }
         }
-        val ok2 = injectEvent(up, 0)
+        val ok2 = injectEvent(up)
         return ok1 || ok2
     }
 
@@ -683,7 +634,6 @@ class ShizukuInputService : IShizukuInput.Stub() {
         val normalized = java.text.Normalizer.normalize(text, java.text.Normalizer.Form.NFD)
             .replace(Regex("\\p{InCombiningDiacriticalMarks}+"), "")
         var injectedAny = false
-        var checkedFirst = false
         for ((idx, ch) in normalized.withIndex()) {
             val events = virtualKcm.getEvents(charArrayOf(ch)) ?: continue
             if (idx > 0) SystemClock.sleep(8)
@@ -694,17 +644,7 @@ class ShizukuInputService : IShizukuInput.Stub() {
                     } catch (_: Throwable) {
                     }
                 }
-                if (!checkedFirst) {
-                    checkedFirst = true
-                    var ok = injectEvent(ev, 1)
-                    if (!ok && displayId > 0 && focusDisplayTask(displayId)) {
-                        SystemClock.sleep(15)
-                        ok = injectEvent(ev, 1)
-                    }
-                    if (ok) injectedAny = true
-                } else if (injectEvent(ev, 0)) {
-                    injectedAny = true
-                }
+                if (injectEvent(ev)) injectedAny = true
             }
         }
         return injectedAny

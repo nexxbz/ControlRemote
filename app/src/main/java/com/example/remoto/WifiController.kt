@@ -79,6 +79,8 @@ class WifiController : RemoteController {
     @Volatile
     private var lastPingSentAt = 0L
     @Volatile
+    private var pongSupported = false
+    @Volatile
     private var lastReconnectFailAt = 0L
     private val moveLock = Any()
     private var pendingDx = 0
@@ -90,7 +92,7 @@ class WifiController : RemoteController {
             val s = socket
             val now = SystemClock.uptimeMillis()
             if (s != null && !s.isClosed) {
-                if (lastPingSentAt > lastPongAt && now - lastPingSentAt > 3000L) {
+                if (pongSupported && lastPingSentAt > lastPongAt && now - lastPingSentAt > 5000L) {
                     io.execute {
                         if (socket === s && lastHost == host) {
                             closeSocketOnly(s)
@@ -116,7 +118,10 @@ class WifiController : RemoteController {
                 while (!s.isClosed) {
                     val line = reader.readLine() ?: break
                     lastPongAt = SystemClock.uptimeMillis()
-                    if (line == "PONG") continue
+                    if (line == "PONG") {
+                        pongSupported = true
+                        continue
+                    }
                     if (line.startsWith("DISPLAYS:")) {
                         val parts = line.substringAfter("DISPLAYS:").split("|")
                         val count = (parts.getOrNull(0)?.toIntOrNull() ?: 1).coerceAtLeast(1)
@@ -186,6 +191,7 @@ class WifiController : RemoteController {
                 lastWriteAt = now
                 lastPongAt = now
                 lastPingSentAt = 0L
+                pongSupported = false
                 lastReconnectFailAt = 0L
                 val fields = reply.removePrefix("OK").trim().split("|")
                 val sdk = fields.getOrNull(1)?.trim()?.toIntOrNull()
