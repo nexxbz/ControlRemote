@@ -160,7 +160,6 @@ class RemoteAccessibilityService : AccessibilityService() {
         regListener = null
         clients.clear()
         ShizukuBridge.unbind()
-        main.removeCallbacksAndMessages(mediaFallbackToken)
         main.removeCallbacksAndMessages(moveVirtualToken)
         main.removeCallbacksAndMessages(verifyOverlayToken)
         main.post {
@@ -533,79 +532,16 @@ class RemoteAccessibilityService : AccessibilityService() {
         am.adjustStreamVolume(AudioManager.STREAM_MUSIC, direction, AudioManager.FLAG_SHOW_UI)
     }
 
-    private val mediaFallbackToken = Any()
-
     private fun playPause(play: Boolean) {
-        main.removeCallbacksAndMessages(mediaFallbackToken)
-        val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
         val directCode = if (play) KeyEvent.KEYCODE_MEDIA_PLAY else KeyEvent.KEYCODE_MEDIA_PAUSE
-
-        if (!sendPcKey(directCode)) {
+        if (!sendPcKey(directCode) { amDispatchMedia(directCode) }) {
             amDispatchMedia(directCode)
-        }
-
-        fun scheduleIfNeeded(delayMs: Long, action: () -> Unit) {
-            main.postAtTime({
-                val playing = am.isMusicActive
-                if ((play && !playing) || (!play && playing)) {
-                    action()
-                }
-            }, mediaFallbackToken, SystemClock.uptimeMillis() + delayMs)
-        }
-
-        scheduleIfNeeded(250L) { amDispatchMedia(directCode) }
-        scheduleIfNeeded(550L) {
-            if (!sendPcKey(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)) {
-                amDispatchMedia(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)
-            }
-        }
-        scheduleIfNeeded(900L) { amDispatchMedia(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE) }
-        scheduleIfNeeded(1250L) {
-            val focused = activeDisplayRoot()?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-            if (focused?.isEditable != true) {
-                sendPcKey(KeyEvent.KEYCODE_SPACE)
-            }
         }
     }
 
     private fun togglePlayPause() {
-        main.removeCallbacksAndMessages(mediaFallbackToken)
-        val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
-        val wasPlaying = am.isMusicActive
-
-        if (!sendPcKey(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)) {
+        if (!sendPcKey(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE) { amDispatchMedia(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE) }) {
             amDispatchMedia(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)
-        }
-
-        fun scheduleIfUnchanged(delayMs: Long, action: () -> Unit) {
-            main.postAtTime({
-                if (am.isMusicActive == wasPlaying) {
-                    action()
-                }
-            }, mediaFallbackToken, SystemClock.uptimeMillis() + delayMs)
-        }
-
-        if (wasPlaying) {
-            scheduleIfUnchanged(250L) { amDispatchMedia(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE) }
-            scheduleIfUnchanged(550L) {
-                if (!sendPcKey(KeyEvent.KEYCODE_MEDIA_PAUSE)) {
-                    amDispatchMedia(KeyEvent.KEYCODE_MEDIA_PAUSE)
-                }
-            }
-            scheduleIfUnchanged(850L) { amDispatchMedia(KeyEvent.KEYCODE_MEDIA_PAUSE) }
-            scheduleIfUnchanged(1150L) {
-                val focused = activeDisplayRoot()?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-                if (focused?.isEditable != true) {
-                    sendPcKey(KeyEvent.KEYCODE_SPACE)
-                }
-            }
-        } else {
-            scheduleIfUnchanged(250L) {
-                if (!sendPcKey(KeyEvent.KEYCODE_MEDIA_PLAY)) {
-                    amDispatchMedia(KeyEvent.KEYCODE_MEDIA_PLAY)
-                }
-            }
-            scheduleIfUnchanged(550L) { amDispatchMedia(KeyEvent.KEYCODE_MEDIA_PLAY) }
         }
     }
 
@@ -1052,6 +988,10 @@ class RemoteAccessibilityService : AccessibilityService() {
     }
 
     private fun displaySize(display: Display): Point {
+        val p = Point()
+        @Suppress("DEPRECATION")
+        display.getRealSize(p)
+        if (p.x > 0 && p.y > 0) return p
         if (Build.VERSION.SDK_INT >= 30) {
             try {
                 val wm = createDisplayContext(display).getSystemService(WindowManager::class.java)
@@ -1062,14 +1002,8 @@ class RemoteAccessibilityService : AccessibilityService() {
             } catch (_: Exception) {
             }
         }
-        val p = Point()
-        @Suppress("DEPRECATION")
-        display.getRealSize(p)
-        if (p.x <= 0 || p.y <= 0) {
-            val m = resources.displayMetrics
-            return Point(m.widthPixels.coerceAtLeast(1), m.heightPixels.coerceAtLeast(1))
-        }
-        return p
+        val m = resources.displayMetrics
+        return Point(m.widthPixels.coerceAtLeast(1), m.heightPixels.coerceAtLeast(1))
     }
 
     private fun activeDisplay(): Display? {
