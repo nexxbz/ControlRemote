@@ -70,6 +70,9 @@ class ShizukuInputService : IShizukuInput.Stub() {
     private var shellOverlayErr: String = ""
     @Volatile
     private var shellOverlayMethod: String = ""
+    private var lastShellX: Int = 0
+    private var lastShellY: Int = 0
+    private val verifyShellToken = Any()
     private val hideShellCursor = Runnable {
         shellCursorView?.visibility = View.GONE
         shellCursorPres?.window?.decorView?.visibility = View.GONE
@@ -333,6 +336,7 @@ class ShizukuInputService : IShizukuInput.Stub() {
 
     private fun removeShellCursorOnThread() {
         cursorHandler.removeCallbacks(hideShellCursor)
+        cursorHandler.removeCallbacksAndMessages(verifyShellToken)
         val pres = shellCursorPres
         shellCursorPres = null
         val v = shellCursorView
@@ -355,12 +359,34 @@ class ShizukuInputService : IShizukuInput.Stub() {
         }
     }
 
+    private fun scheduleVerifyShellCursor(displayId: Int, tag: String) {
+        cursorHandler.removeCallbacksAndMessages(verifyShellToken)
+        cursorHandler.postAtTime({
+            val v = shellCursorView ?: return@postAtTime
+            if (shellCursorDisplayId != displayId) return@postAtTime
+            val att = v.attachedDisplayId
+            val dr = v.drawCount
+            if ((att != null && att != displayId) || dr == 0) {
+                failedShellMethods.getOrPut(displayId) { mutableSetOf() }.add(tag)
+                shellOverlayErr = if (att != null && att != displayId) {
+                    "$tag:wrongDisp($att!=$displayId)"
+                } else {
+                    "$tag:noDraw"
+                }
+                removeShellCursorOnThread()
+                showOverlayCursorOnThread(displayId, lastShellX, lastShellY)
+            }
+        }, verifyShellToken, SystemClock.uptimeMillis() + 180L)
+    }
+
     private fun showOverlayCursorOnThread(displayId: Int, x: Int, y: Int): Boolean {
+        lastShellX = x
+        lastShellY = y
         val existingView = shellCursorView
         if (existingView != null && shellCursorDisplayId == displayId) {
             val att = existingView.attachedDisplayId
             val age = SystemClock.uptimeMillis() - shellCursorAddedAt
-            val failedAttach = (att != null && att != displayId) || (age > 220L && existingView.drawCount == 0)
+            val failedAttach = (att != null && att != displayId) || (age > 180L && existingView.drawCount == 0)
             if (failedAttach) {
                 failedShellMethods.getOrPut(displayId) { mutableSetOf() }.add(shellOverlayMethod)
                 shellOverlayErr = if (att != null && att != displayId) {
@@ -389,6 +415,7 @@ class ShizukuInputService : IShizukuInput.Stub() {
                         cursorHandler.postDelayed(hideShellCursor, 15000L)
                         return true
                     } catch (_: Throwable) {
+                        failedShellMethods.getOrPut(displayId) { mutableSetOf() }.add(shellOverlayMethod)
                         removeShellCursorOnThread()
                     }
                 }
@@ -490,6 +517,7 @@ class ShizukuInputService : IShizukuInput.Stub() {
                 shellOverlayErr = ""
                 cursorHandler.removeCallbacks(hideShellCursor)
                 cursorHandler.postDelayed(hideShellCursor, 15000L)
+                scheduleVerifyShellCursor(displayId, tag)
                 return true
             } catch (t: Throwable) {
                 lastErr = "$tag:${t.javaClass.simpleName}:${t.message ?: ""}"
@@ -512,12 +540,22 @@ class ShizukuInputService : IShizukuInput.Stub() {
                             WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
                     )
                     win.setGravity(Gravity.TOP or Gravity.START)
+                    win.setLayout(view.prefW, view.prefH)
+                    win.attributes = win.attributes.apply {
+                        width = view.prefW
+                        height = view.prefH
+                        this.x = x
+                        this.y = y
+                        packageName = shellPkgName
+                    }
                 }
                 pres.setContentView(view)
                 pres.show()
                 if (win != null) {
                     win.setLayout(view.prefW, view.prefH)
                     win.attributes = win.attributes.apply {
+                        width = view.prefW
+                        height = view.prefH
                         this.x = x
                         this.y = y
                         packageName = shellPkgName
@@ -533,6 +571,7 @@ class ShizukuInputService : IShizukuInput.Stub() {
                 shellOverlayErr = ""
                 cursorHandler.removeCallbacks(hideShellCursor)
                 cursorHandler.postDelayed(hideShellCursor, 15000L)
+                scheduleVerifyShellCursor(displayId, "ShPres")
                 return true
             } catch (t: Throwable) {
                 lastErr = "ShPres:${t.javaClass.simpleName}:${t.message ?: ""}"

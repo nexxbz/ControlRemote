@@ -135,7 +135,7 @@ fun RemoteScreen(
                 IconButton(onClick = {
                     val next = !touchpad
                     touchpad = next
-                    if (!next) onHideMouse()
+                    if (next) onSelectDisplay(activeDisplayIndex, true) else onHideMouse()
                 }) {
                     Icon(if (touchpad) Icons.Filled.OpenWith else Icons.Filled.Mouse, null, tint = Ico, modifier = Modifier.size(28.dp))
                 }

@@ -1126,7 +1126,29 @@ class RemoteAccessibilityService : AccessibilityService() {
         val a11yType = WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
         val appType = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
 
-        // 1. TYPE_ACCESSIBILITY_OVERLAY primero (no requiere SYSTEM_ALERT_WINDOW y tiene capa más alta)
+        if (Settings.canDrawOverlays(this)) {
+            if (Build.VERSION.SDK_INT >= 31) {
+                for ((baseTag, base) in listOf("AppWinCtx" to appCtx, "AppWin" to this)) {
+                    try {
+                        val winCtx = base.createWindowContext(display, appType, null)
+                        winCtx.getSystemService(WindowManager::class.java)?.let { wm ->
+                            attempts.add(OverlayCandidate(wm, winCtx, appType, baseTag))
+                        }
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+            for ((dTag, base) in listOf("AppDisp" to appCtx, "AppSvcDisp" to this)) {
+                try {
+                    val displayCtx = base.createDisplayContext(display)
+                    displayCtx.getSystemService(WindowManager::class.java)?.let { wm ->
+                        attempts.add(OverlayCandidate(wm, displayCtx, appType, dTag))
+                    }
+                } catch (_: Exception) {
+                }
+            }
+        }
+
         if (Build.VERSION.SDK_INT >= 31) {
             try {
                 val winCtx = createWindowContext(display, a11yType, null)
@@ -1138,50 +1160,10 @@ class RemoteAccessibilityService : AccessibilityService() {
         }
         try {
             val dCtx = createDisplayContext(display)
-            if (Build.VERSION.SDK_INT >= 30) {
-                try {
-                    val winCtx = dCtx.createWindowContext(a11yType, null)
-                    winCtx.getSystemService(WindowManager::class.java)?.let { wm ->
-                        attempts.add(OverlayCandidate(wm, winCtx, a11yType, "A11yDispWin"))
-                    }
-                } catch (_: Exception) {
-                }
-            }
             dCtx.getSystemService(WindowManager::class.java)?.let { wm ->
                 attempts.add(OverlayCandidate(wm, dCtx, a11yType, "A11yDisp"))
             }
         } catch (_: Exception) {
-        }
-
-        // 2. TYPE_APPLICATION_OVERLAY con el contexto del servicio y de la app
-        if (Build.VERSION.SDK_INT >= 31) {
-            for ((baseTag, base) in listOf("AppWin" to this, "AppWinCtx" to appCtx)) {
-                try {
-                    val winCtx = base.createWindowContext(display, appType, null)
-                    winCtx.getSystemService(WindowManager::class.java)?.let { wm ->
-                        attempts.add(OverlayCandidate(wm, winCtx, appType, baseTag))
-                    }
-                } catch (_: Exception) {
-                }
-            }
-        }
-        for ((dTag, base) in listOf("AppDisp" to appCtx, "AppSvcDisp" to this)) {
-            try {
-                val displayCtx = base.createDisplayContext(display)
-                if (Build.VERSION.SDK_INT >= 30) {
-                    try {
-                        val winCtx = displayCtx.createWindowContext(appType, null)
-                        winCtx.getSystemService(WindowManager::class.java)?.let { wm ->
-                            attempts.add(OverlayCandidate(wm, winCtx, appType, "${dTag}Win"))
-                        }
-                    } catch (_: Exception) {
-                    }
-                }
-                displayCtx.getSystemService(WindowManager::class.java)?.let { wm ->
-                    attempts.add(OverlayCandidate(wm, displayCtx, appType, dTag))
-                }
-            } catch (_: Exception) {
-            }
         }
         return attempts
     }
@@ -1206,7 +1188,7 @@ class RemoteAccessibilityService : AccessibilityService() {
             } else {
                 notifyDisplayState()
             }
-        }, verifyOverlayToken, SystemClock.uptimeMillis() + 240L)
+        }, verifyOverlayToken, SystemClock.uptimeMillis() + 150L)
     }
 
     private fun tryAddCursorView(display: Display, x: Int, y: Int): Boolean {
@@ -1249,11 +1231,13 @@ class RemoteAccessibilityService : AccessibilityService() {
         }
 
         if (display.displayId != Display.DEFAULT_DISPLAY) {
-            val presTypes = listOf(
-                "PresA11y" to WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-                "PresApp" to WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-                "PresDef" to null
-            )
+            val presTypes = buildList {
+                if (Settings.canDrawOverlays(this@RemoteAccessibilityService)) {
+                    add("PresApp" to WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY)
+                }
+                add("PresA11y" to WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY)
+                add("PresDef" to null)
+            }
             for ((tag, pType) in presTypes) {
                 if (tag in failed) continue
                 try {
@@ -1272,12 +1256,21 @@ class RemoteAccessibilityService : AccessibilityService() {
                                 WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
                         )
                         win.setGravity(Gravity.TOP or Gravity.START)
+                        win.setLayout(view.prefW, view.prefH)
+                        win.attributes = win.attributes.apply {
+                            width = view.prefW
+                            height = view.prefH
+                            this.x = posX
+                            this.y = posY
+                        }
                     }
                     pres.setContentView(view)
                     pres.show()
                     if (win != null) {
                         win.setLayout(view.prefW, view.prefH)
                         win.attributes = win.attributes.apply {
+                            width = view.prefW
+                            height = view.prefH
                             this.x = posX
                             this.y = posY
                         }
@@ -1574,7 +1567,6 @@ class RemoteAccessibilityService : AccessibilityService() {
             if (!added && targetDisplayId != Display.DEFAULT_DISPLAY && ShizukuBridge.isReady() && SystemClock.uptimeMillis() >= blockedUntil) {
                 shizukuOverlayActive = true
                 cursorDisplayId = targetDisplayId
-                secondaryOverlayBlocked = true
                 ShizukuBridge.showOverlayCursor(targetDisplayId, posX, posY) { ok, st ->
                     shizukuOverlayActive = ok
                     if (ok && activeDisplayId == targetDisplayId) {
@@ -1582,28 +1574,6 @@ class RemoteAccessibilityService : AccessibilityService() {
                         shizukuOverlayStatus = st.ifEmpty { "Shizuku" }
                         lastOverlayError = ""
                         notifyDisplayState()
-                        main.postDelayed({
-                            if (shizukuOverlayActive && activeDisplayId == targetDisplayId) {
-                                ShizukuBridge.getOverlayStatusAsync { latest ->
-                                    if (latest.startsWith("ERR:") || latest.contains(":dr=0")) {
-                                        ShizukuBridge.showOverlayCursor(targetDisplayId, cx.toInt() + 2, cy.toInt() + 2) { ok2, st2 ->
-                                            shizukuOverlayActive = ok2
-                                            if (ok2) {
-                                                shizukuOverlayStatus = st2.ifEmpty { "Shizuku" }
-                                            } else {
-                                                shizukuOverlayBlockedUntil[targetDisplayId] = SystemClock.uptimeMillis() + 3000L
-                                                secondaryOverlayBlocked = true
-                                                if (st2.isNotEmpty()) lastOverlayError = st2
-                                            }
-                                            notifyDisplayState()
-                                        }
-                                    } else if (latest.isNotEmpty() && latest != shizukuOverlayStatus) {
-                                        shizukuOverlayStatus = latest
-                                        notifyDisplayState()
-                                    }
-                                }
-                            }
-                        }, 260L)
                     } else if (!ok) {
                         shizukuOverlayBlockedUntil[targetDisplayId] = SystemClock.uptimeMillis() + 3000L
                         secondaryOverlayBlocked = true
@@ -1632,7 +1602,12 @@ class RemoteAccessibilityService : AccessibilityService() {
                 }
                 existing.invalidate()
             } catch (_: Exception) {
+                if (targetDisplayId != Display.DEFAULT_DISPLAY && lastOverlayMethod.isNotEmpty()) {
+                    failedOverlayMethods.getOrPut(targetDisplayId) { mutableSetOf() }.add(lastOverlayMethod)
+                }
                 removeCursor()
+                showCursor()
+                return
             }
             if (secondaryOverlayBlocked && targetDisplayId == Display.DEFAULT_DISPLAY) {
                 secondaryOverlayBlocked = false
